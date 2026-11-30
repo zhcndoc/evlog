@@ -3,14 +3,14 @@
 设计说明分为两部分。当前运行的是主体门控（`agent/lib/trust.ts` 中的
 `isMaintainer`，由 `MAINTAINER_PRINCIPALS` 支持）、GitHub 扩展中的按工具
 `requireApproval` 映射（`agent/extensions/github.ts`），以及
-`agent/lib/github/label-approval.ts` 中的 `writePolicy`：它会自动批准维护者，询问其他人，并直接拒绝自主回合。本文其余内容建立在 `tier` / `threadTier` 属性之上，这部分仍是提案。Evi 仍限制为单个用户（`onComment` 会拒绝除 `hugorcd` 之外的所有人），解除该限制前必须先加入层级属性。它不是自主 hook 的前置条件：`onIssue` 已接入，`writePolicy` 会覆盖这些回合。
+`agent/lib/github/label-approval.ts` 中的 `writePolicy`：它会自动批准维护者，询问其他人，并直接拒绝自主回合。本文其余内容建立在 `tier` / `threadTier` 属性之上，这部分仍是提案。只有对讨论串所属仓库拥有 Maintain 或 Admin 权限的人发出的评论才会送达 Evi（频道设置为 `respondTo: 'maintainers'`）。启用 `actAs: 'caller'` 时，只有调用者的角色允许的操作才会以 App 身份执行。扩大权限范围之前，必须先加入层级属性。它不是自主 hook 的前置条件：`onIssue` 已接入，`writePolicy` 会覆盖这些回合。
 
 ## 此处的批准并不是授权控制
 
 Evi 具备维护者工具权限面，而 GitHub 扩展会通过 `requireApproval` 中自己的谓词处理几乎所有写入。只有被省略的 `closeIssue` 和 `createPullRequestReview` 会回退到 SDK 的 `always()` 默认值。在 Slack 或 Web 上，这是真正的控制措施。
 但在 GitHub 上并非如此，原因有三，而且会相互叠加：
 
-1. **不存在批准卡片。** 根据 eve 的 GitHub channel 文档，`input.requested` 事件“会以评论提示的形式发布，而用户的回复评论会映射回待处理的输入请求。”它就是一条评论。
+1. **不存在批准卡片。** 根据 eve 的 GitHub 频道文档，“批准请求或问题以评论的形式发布。用户通过回复评论来回答。”交互发生在评论中。
 2. **谁先回复，谁就回答。** 上游存在绑定机制：eve 会在待处理请求中记录请求者的 auth，并导出 `ApprovalResponsePolicy`，由它决定回复者能否完成调用。当前部署没有配置该策略，因此攻击者可以在 GitHub 上批准自己的写入操作。
 3. **自主运行的交互轮次无人可询问。** 频道已经接入 `onIssue`，其处理方式是直接拒绝而不是显示卡片：`writePolicy` 会拒绝除标签和分流工作之外的所有自主写入，因为审批请求会永远停留在没有人批准的状态。
 
@@ -52,7 +52,7 @@ return { auth: { ...auth, attributes: { ...auth.attributes, tier } } }
 ## 使用审批谓词强制执行，并将其作为策略
 
 `requireApproval` 接受一个按工具设置的谓词，该谓词接收
-`{ session, toolName, toolInput, approvedTools, callId }`。其中两个返回值无需人工介入即可完成解析：
+`{ session, toolName, toolInput, callId }`。其中两个返回值无需人工介入即可完成解析：
 
 - `'not-applicable'` — 立即运行，不弹出提示
 - `{ type: 'denied', reason }` — 在服务端拒绝，任何评论都无法推翻
@@ -98,9 +98,20 @@ requireApproval: {
 
 其他所有操作即使对于管理员也仍需获得实际批准：`createIssue`、`closeIssue`、
 `deleteIssueComment`、`deletePullRequestComment`、`createPullRequest`、
-`updatePullRequest`、`createPullRequestReview`。代码本身不会通过 API 移动：
-它会通过 `git__push` 从沙盒发布，而该工具仅挂载在通过
-`agent/lib/trust.ts` 中的 `canAccessAdminTools` 的会话上：维护者，以及会推送功能分支来交付 PR 的计划会话。它会对所有调用者拒绝 `main` 和 `master`。
+`updatePullRequest`、`createPullRequestReview`。代码由沙盒通过 `git__push` 发布，`github__*` 工具不负责发布代码。`git__push` 仅挂载在通过
+`agent/lib/trust.ts` 中的 `canAccessAdminTools` 的会话上：维护者，以及会推送功能分支来交付 PR 的计划会话。它会对所有调用者拒绝 `main` 和 `master`。eve 的 Git 扩展 `git__gh` 为同一批会话提供克隆和拉取功能，其 `authorize`（`agent/lib/github/gh.ts`）会拒绝 `git push`，防止未签名的提交从沙盒发布。
+
+### `git__push` 可以对分支执行的操作
+
+`git__push` 根据操作对仓库的影响分类，因此无须在提示中逐项列出允许的情形。
+
+| 影响 | 示例 | 策略 |
+|---|---|---|
+| 为功能分支追加提交 | 修复，或合入基分支以解决冲突 | 允许，无需批准 |
+| 改写功能分支 | 变基和强制推送 | 不可用，`git__push` 只允许快进 |
+| 改动 `main`、标签、发布版本或设置 | | 始终禁止，由代码强制执行 |
+
+合并提交无法通过逐个重放签名提交来发布，因此 `agent/lib/github/signed-push.ts` 中的 `publishMerge` 使用 Git 数据库 API 构建合并提交。GitHub 会为 App 通过该 API 创建且未指定自定义作者的提交签名。第二个父提交必须已经位于 GitHub 上，且在默认分支或推送分支的开放 PR 的基分支上，因此合并只会引入经过审阅的代码。只有 GitHub 确认基分支受保护时才能使用，因为 PR 可以将任何分支设为基分支。它只上传两个父提交都没有的 blob，即解决冲突产生的文件。这些文件和其他提交中的文件一样，必须是普通文件。引用通过 `force: false` 更新。这不会扩大权限，因为这些会话已经可以向功能分支写入任意文件，且 PR 相对于 `main` 的差异仍会显示合并所解决的每一行。
 
 发布相关的写入操作根本不在列表中：`AGENTS.md` 禁止代理创建发布版本，
 因此工具集只提供读取这些内容的能力。

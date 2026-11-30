@@ -16,7 +16,6 @@ export interface SazabiConfig {
   endpoint: string
   /** Passed through to the OTLP encoder; maps to `service.name`. */
   serviceName?: string
-  /** Additional OTLP resource attributes. */
   resourceAttributes?: Record<string, string | number | boolean>
   /** Request timeout in milliseconds. Default: 5000 */
   timeout?: number
@@ -93,6 +92,8 @@ export function createSazabiDrain(overrides?: Partial<SazabiConfig>) {
       return config as SazabiConfig
     },
     send: sendBatchToSazabi,
+    // Raw callers (the pipeline) own retries: single attempt unless the config sets retries explicitly.
+    rawSend: (events, config) => sendBatchToSazabi(events, { ...config, retries: config.retries ?? 0 }),
   })
 }
 

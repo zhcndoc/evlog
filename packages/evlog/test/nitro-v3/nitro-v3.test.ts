@@ -92,7 +92,7 @@ describe.sequential('Nitro v3 Server with evlog', () => {
     }
   })
 
-  it.sequential('should pass streaming responses through and emit at header time', async () => {
+  it.sequential('should pass streaming responses through and emit once the body ends', async () => {
     const logs: any[] = []
     const mockFn = vi.fn((context) => {
       logs.push(String(context))
@@ -104,22 +104,20 @@ describe.sequential('Nitro v3 Server with evlog', () => {
     try {
       const res = await server.fetch(new Request(new URL('/stream', server.url)))
 
-      expect(res.status).toBe(200)
+      expect(res.status).toBe(207)
 
       // The plugin must not lock, wrap, or replace the streaming body
       const text = await res.text()
       expect(text).toContain('data: one')
       expect(text).toContain('data: two')
 
-      // Wait for the async log write deterministically instead of sleeping
-      await vi.waitFor(
-        () => expect(logs.join('\n')).toMatch(/INFO.*GET \/stream.*200/),
-        { timeout: 1000, interval: 5 },
-      )
+      const streamDrains = () => [...logs.join('\n').matchAll(/\[TEST:DRAIN\] (.+)/g)]
+        .map(match => JSON.parse(match[1]))
+        .filter(drain => drain.requestPath === '/stream')
+      await vi.waitFor(() => expect(streamDrains()).toHaveLength(1), { timeout: 1000, interval: 5 })
 
-      const logOutput = logs.join('\n')
-      expect(logOutput).toContain('stream:')
-      expect(logOutput).toContain('kind=sse')
+      expect(streamDrains()[0]).toMatchObject({ status: 207, stream: { kind: 'sse', late: true } })
+      expect(logs.join('\n')).not.toContain('called after the wide event was emitted')
     } finally {
       consola.restoreAll()
     }
@@ -314,6 +312,36 @@ describe.sequential('Nitro v3 Server with evlog', () => {
     } finally {
       consola.restoreAll()
     }
+  })
+
+  it.sequential('emits one event carrying the audit when an excluded route records one and fails', async () => {
+    const request = async (path: string) => {
+      const id = crypto.randomUUID()
+      const res = await server.fetch(new Request(new URL(path, server.url), { headers: { 'x-test-capture': id } }))
+      return { id, status: res.status }
+    }
+    const readCapture = async (id: string) => (await server.fetch(new Request(new URL(`/drain-capture?id=${id}`, server.url)))).json()
+
+    // Response hooks finish before the response is returned, so this route can no longer emit.
+    const probe = await request('/internal/probe')
+    expect(probe.status).toBe(200)
+    expect(await readCapture(probe.id)).toEqual({ emits: 0, events: [], errorHooksDone: false })
+
+    const failed = await request('/internal/audit-throws')
+    expect(failed.status).toBe(500)
+    const settled = await vi.waitFor(async () => {
+      const snapshot = await readCapture(failed.id)
+      expect(snapshot.errorHooksDone).toBe(true)
+      return snapshot
+    })
+    expect(settled.emits).toBe(1)
+    await vi.waitFor(async () => expect((await readCapture(failed.id)).events).toEqual([
+      expect.objectContaining({
+        level: 'error',
+        status: 500,
+        audit: expect.objectContaining({ action: 'token.revoke' }),
+      })
+    ]))
   })
 
   it('keeps a drain another plugin set with initLogger during startup', async () => {

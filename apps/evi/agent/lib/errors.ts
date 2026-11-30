@@ -29,10 +29,6 @@ export const eviErrors = defineErrorCatalog('evi', {
   GIT_COMMAND_FAILED: {
     message: ({ command, exitCode }: { command: string, exitCode: number }) => `git ${command} exited ${exitCode}`,
   },
-  GIT_NO_COMMITS: {
-    message: ({ repository }: { repository: string }) => `${repository} has no commits to check out.`,
-  },
-  INSTALL_FAILED: { message: ({ exitCode }: { exitCode: number }) => `install exited ${exitCode}` },
 
   TURBO_NOT_CONFIGURED: {
     message: 'TURBO_TEAM and VERCEL_TEAM_ID must be configured for remote caching.',
@@ -87,6 +83,12 @@ export const eviErrors = defineErrorCatalog('evi', {
     message: 'Page or source revision changed since review. Capture and review it again.',
   },
 
+  SLACK_REQUEST_FAILED: {
+    status: 502,
+    message: ({ operation, slackError }: { operation: string, slackError: string }) => `Slack ${operation} failed: ${slackError}`,
+  },
+  SCHEDULE_FROM_SCHEDULED_RUN: { status: 403, message: 'Scheduled runs can\'t create or replace schedules.' },
+  SCHEDULE_NEEDS_SLACK_MESSAGE: { status: 400, message: 'Schedules can only be created from a Slack message.' },
   SLACK_CHANNEL_NOT_CONFIGURED: {
     message: 'EVI_SLACK_CHANNEL_ID is required for scheduled runs.',
     fix: 'Set EVI_SLACK_CHANNEL_ID on the deployment.',

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createError as h3CreateError } from 'h3'
+import { audit } from '../../src/audit'
 import { EvlogError, createError } from '../../src/error'
 import { createLogger, createRequestLogger, getEnvironment, initLogger, isEnabled, log } from '../../src/logger'
 import { withFakeTimers } from '../helpers/timers'
@@ -398,6 +399,63 @@ describe('log', () => {
     expect(outer.cause).toBe(inner)
   })
 
+  it('cuts a cycle in context that holds no error', () => {
+    const { drain } = createPipelineSpies()
+    initLogger({ pretty: false, drain })
+    const node: Record<string, unknown> = { id: 'a' }
+    node.self = node
+    const logger = createLogger()
+    logger.set({ node })
+    logger.emit()
+
+    const event = defined(findEventViaDrain(drain, () => true))
+    expect(event.node).toEqual({ id: 'a', self: '[Circular]' })
+  })
+
+  it('serializes an error inside an array that overrides its own methods', () => {
+    const { drain } = createPipelineSpies()
+    initLogger({ pretty: false, drain })
+    const items = Object.assign([new Error('boom')], { some: undefined })
+    const logger = createLogger()
+    logger.set({ items })
+    logger.emit()
+
+    const [first] = defined(findEventViaDrain(drain, () => true)).items as unknown[]
+    expect(first).toMatchObject({ message: 'boom' })
+    expect(first).not.toBeInstanceOf(Error)
+  })
+
+  it('does not read inherited fields of a context value', () => {
+    const { drain } = createPipelineSpies()
+    initLogger({ pretty: false, drain })
+    const proto = {
+      get boom(): never {
+        throw new Error('inherited getter')
+      },
+    }
+    const value = Object.assign(Object.create(proto), { id: 'a' })
+    const logger = createLogger()
+    expect(() => logger.set({ value })).not.toThrow()
+    logger.emit()
+
+    expect(defined(findEventViaDrain(drain, () => true)).value).toEqual({ id: 'a' })
+  })
+
+  it('serializes an error nested deeper than a few levels of context', () => {
+    const { drain } = createPipelineSpies()
+    initLogger({ pretty: false, drain })
+    let value: Record<string, unknown> = { error: new Error('deep') }
+    for (let i = 0; i < 40; i++) value = { child: value }
+    const logger = createLogger()
+    logger.set({ value })
+    logger.emit()
+
+    let node = defined(findEventViaDrain(drain, () => true)).value as Record<string, unknown>
+    for (let i = 0; i < 40; i++) node = node.child as Record<string, unknown>
+    expect(node.error).toMatchObject({ name: 'Error', message: 'deep' })
+    expect(node.error).not.toBeInstanceOf(Error)
+  })
+
   it('uses error console method for error level', () => {
     const errorSpy = vi.spyOn(console, 'error')
     log.error('db', 'Connection failed')
@@ -467,6 +525,94 @@ describe('minLevel', () => {
     expect(infoSpy).not.toHaveBeenCalled()
   })
 })
+describe('sampling.minLevel', () => {
+  beforeEach(() => {
+    vi.spyOn(console, 'info').mockImplementation(() => {})
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('drops wide events below the floor and keeps the rest', () => {
+    initLogger({ pretty: false, sampling: { minLevel: 'warn' } })
+
+    expect(createRequestLogger({ path: '/info' }).emit()).toBeNull()
+    expect(createLogger({ job: 'sync' }).emit()).toBeNull()
+
+    const warnLogger = createRequestLogger({ path: '/warn' })
+    warnLogger.warn('slow upstream')
+    expect(defined(warnLogger.emit()).level).toBe('warn')
+  })
+
+  it('always emits error and fatal events', () => {
+    initLogger({ pretty: false, sampling: { minLevel: 'warn' } })
+
+    const errorLogger = createRequestLogger({ path: '/error' })
+    errorLogger.error(new Error('boom'))
+    expect(defined(errorLogger.emit()).level).toBe('error')
+
+    const fatalLogger = createRequestLogger({ path: '/fatal' })
+    fatalLogger.fatal('down')
+    expect(defined(fatalLogger.emit()).level).toBe('fatal')
+  })
+
+  it('emits error and fatal events when the floor arrives untyped, as from an env variable', () => {
+    for (const floor of ['WARN', 'fatal']) {
+      initLogger({ pretty: false, sampling: { minLevel: floor as 'warn' } })
+
+      const errorLogger = createRequestLogger({ path: '/error' })
+      errorLogger.error(new Error('boom'))
+      expect(defined(errorLogger.emit()).level).toBe('error')
+
+      const fatalLogger = createRequestLogger({ path: '/fatal' })
+      fatalLogger.fatal('down')
+      expect(defined(fatalLogger.emit()).level).toBe('fatal')
+    }
+  })
+
+  it('runs before sampling.keep, so a keep rule does not rescue an event below the floor', () => {
+    initLogger({ pretty: false, sampling: { minLevel: 'warn', keep: [{ duration: 0 }] } })
+
+    const logger = createRequestLogger({ path: '/slow' })
+    expect(logger.emit({ _durationMs: 5000 })).toBeNull()
+  })
+
+  it('runs before a tail-sampling force keep from middleware', () => {
+    initLogger({ pretty: false, sampling: { minLevel: 'warn' } })
+
+    expect(createRequestLogger({ path: '/kept' }).emit({ _forceKeep: true })).toBeNull()
+  })
+
+  it('still emits audit events below the floor', () => {
+    initLogger({ pretty: false, sampling: { minLevel: 'warn' } })
+
+    const event = defined(audit({
+      action: 'invoice.refund',
+      actor: { type: 'user', id: 'u1' },
+      target: { type: 'invoice', id: 'inv_1' },
+      outcome: 'success',
+    }))
+    expect(event.level).toBe('info')
+  })
+
+  it('does not apply to the global log API', () => {
+    const { drain } = createPipelineSpies()
+    initLogger({ pretty: false, sampling: { minLevel: 'warn' }, drain })
+
+    log.info({ action: 'checkout' })
+    expect(drain).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps every level when unset', () => {
+    initLogger({ pretty: false })
+
+    expect(defined(createRequestLogger({ path: '/info' }).emit()).level).toBe('info')
+  })
+})
+
 describe('createLogger', () => {
   let infoSpy: ReturnType<typeof vi.spyOn>
 

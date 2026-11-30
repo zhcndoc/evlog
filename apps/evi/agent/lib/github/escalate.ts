@@ -2,9 +2,8 @@ import { EvlogError } from 'evlog'
 import { eviErrors } from '../errors'
 import { jobLogger } from '../job'
 import { type Repository, repositorySlug } from '../repo'
-import { MAINTAINER_GITHUB_LOGIN } from '../trust'
-import { githubCredentialsFor } from './credentials'
-import { mintInstallationToken } from './push'
+import { ESCALATION_GITHUB_LOGIN } from '../trust'
+import { githubCredentialsFor, mintInstallationToken } from './credentials'
 
 const GITHUB_API = 'https://api.github.com'
 
@@ -18,8 +17,8 @@ interface ChannelStateSlice {
 /**
  * A first-responder session is the only GitHub dispatch with no triggering
  * comment: it starts from the `issues` webhook, while every interactive
- * session starts from a mention comment. `session.failed` handlers receive no
- * session auth, so this state shape is how they recognize an autonomous run.
+ * session starts from a mention comment. A failed session may have no turn
+ * auth to read, so `session.ended` recognizes an autonomous run by this shape.
  */
 export function isAutonomousTriageState(state: ChannelStateSlice): boolean {
   return state.issueNumber !== null && state.triggeringCommentId === null
@@ -27,8 +26,8 @@ export function isAutonomousTriageState(state: ChannelStateSlice): boolean {
 
 /**
  * Silent escalation for a failed autonomous triage: label the issue and assign
- * the maintainer so it lands in his notifications, without posting a bot error
- * comment in front of the community.
+ * the escalation login so it lands in their notifications, without posting a
+ * bot error comment in front of the community.
  */
 export async function escalateFailedTriage(repository: Repository, issueNumber: number): Promise<void> {
   const slug = repositorySlug(repository)
@@ -38,7 +37,7 @@ export async function escalateFailedTriage(repository: Repository, issueNumber: 
     labels: [ESCALATION_LABEL],
   })
   await githubRequest(token, 'POST', `/repos/${slug}/issues/${issueNumber}/assignees`, {
-    assignees: [MAINTAINER_GITHUB_LOGIN],
+    assignees: [ESCALATION_GITHUB_LOGIN],
   })
 }
 

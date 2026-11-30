@@ -294,6 +294,55 @@ describe('formatMapReport', () => {
     expect(byFile).toBe(byPath)
   })
 
+  describe('a file that declares several entry points', () => {
+    const express = async (): Promise<{ ctx: CliContext, result: MapResult }> => {
+      const cwd = await copyFixture('express-basic')
+      await writeFile(join(cwd, 'src/index.ts'), [
+        'import express from \'express\'',
+        'import { evlog } from \'evlog/express\'',
+        'const app = express()',
+        'app.use(evlog())',
+        'app.get(\'/health\', (_req, res) => res.json({ ok: true }))',
+        'app.get(\'/orders\', (req, res) => {',
+        '  req.log.set({ orders: { count: 2 } })',
+        '  res.json([])',
+        '})',
+        'app.post(\'/orders\', (_req, res) => res.json({ ok: true }))',
+        '',
+      ].join('\n'))
+      const ctx = fakeContext(cwd, { columns: 120 })
+      return { ctx, result: await runMap(ctx, undefined, { noWrite: true }) }
+    }
+
+    it('names each of them in the --all matrix, and leaves a lone entry point named by its file', async () => {
+      const { ctx, result } = await express()
+      const rows = formatMapReport(ctx, result, { all: true }).split('\n')
+
+      expect(rows.find(row => row.includes('index.ts · GET /health'))).toMatch(/\b45\b/)
+      expect(rows.find(row => row.includes('index.ts · GET /orders'))).toMatch(/\b100\b/)
+      expect(rows.find(row => row.includes('index.ts · POST /orders'))).toMatch(/\b45\b/)
+      expect(rows.find(row => row.includes('checkout.ts'))).not.toContain('POST /checkout')
+    })
+
+    it('inspects one by method and path when two share the path', async () => {
+      const { ctx, result } = await express()
+
+      expect(formatMapReport(ctx, result, { entry: 'GET /orders' })).toContain('100/100')
+      expect(formatMapReport(ctx, result, { entry: 'POST /orders' })).toContain('45/100')
+    })
+
+    it('lists the others when one is inspected by file path', async () => {
+      const { ctx, result } = await express()
+      const out = formatMapReport(ctx, result, { entry: 'src/index.ts' })
+
+      expect(out).toContain('ALSO IN THIS FILE')
+      expect(out).toMatch(/GET\s+\/orders\s+100/)
+      expect(out).toMatch(/POST\s+\/orders\s+45/)
+      expect(out).toContain('evlog map "POST /orders"')
+      expect(formatMapReport(ctx, result, { entry: 'src/checkout.ts' })).not.toContain('ALSO IN THIS FILE')
+    })
+  })
+
   it('accepts the ./ prefix a shell completes', async () => {
     const { ctx, result } = await nuxt()
     const bare = formatMapReport(ctx, result, { entry: 'server/api/payments/stripe.post.ts' })
@@ -410,8 +459,126 @@ describe('map command', () => {
 
     await runCommand(map, { rawArgs: ['--cwd', cwd, '--json', '--no-header', '--no-write', '--min-score', value] })
 
-    expect(process.exitCode).toBe(1)
+    expect(process.exitCode).toBe(2)
     expect(stdout.mock.calls.map(([chunk]) => String(chunk)).join('')).toContain('MAP_INVALID_MIN_SCORE')
+  })
+
+  it.each([
+    { name: 'an empty --min-score', args: ['--min-score', ''], code: 'cli.MAP_INVALID_MIN_SCORE' },
+    { name: '--min-score with no value', args: ['--min-score'], code: 'cli.FLAG_NEEDS_VALUE' },
+    { name: '--min-score followed by another flag', args: ['--min-score', '--all'], code: 'cli.FLAG_NEEDS_VALUE' },
+    { name: 'a mistyped --min-score', args: ['--min-scor', '100'], code: 'cli.UNKNOWN_FLAG' },
+    { name: 'an unknown --framework', args: ['--framework', 'rails'], code: 'cli.MAP_INVALID_FRAMEWORK' },
+    { name: 'an unknown --format', args: ['--format', 'xml'], code: 'cli.MAP_INVALID_FORMAT' },
+  ])('stops on $name with a usage error instead of running ungated', async ({ args, code }) => {
+    const cwd = join(FIXTURES, 'nuxt-basic')
+    const stdout = vi.spyOn(process.stdout, 'write').mockImplementation(() => true)
+    vi.spyOn(process.stderr, 'write').mockImplementation(() => true)
+
+    await runCommand(map, { rawArgs: ['--cwd', cwd, '--json', '--no-header', '--no-write', ...args] })
+
+    const payload = JSON.parse(stdout.mock.calls.map(([chunk]) => String(chunk)).join('')) as { error?: { code: string } }
+    expect(payload.error?.code).toBe(code)
+    expect(process.exitCode).toBe(2)
+  })
+
+  it('applies both gates when a bare --baseline comes before --min-score', async () => {
+    const cwd = await copyFixture('nuxt-basic')
+    const stdout = vi.spyOn(process.stdout, 'write').mockImplementation(() => true)
+    vi.spyOn(process.stderr, 'write').mockImplementation(() => true)
+    await runCommand(map, { rawArgs: ['--cwd', cwd, '--json', '--no-header'] })
+    stdout.mockClear()
+
+    await runCommand(map, { rawArgs: ['--cwd', cwd, '--json', '--no-header', '--no-write', '--baseline', '--min-score', '100'] })
+
+    const payload = JSON.parse(stdout.mock.calls.map(([chunk]) => String(chunk)).join('')) as { error?: unknown, baseline?: { regressions: unknown[] } }
+    expect(payload.error).toBeUndefined()
+    expect(payload.baseline?.regressions).toEqual([])
+    expect(process.exitCode).toBe(1)
+  })
+
+  it.each([
+    { gate: '--min-score', args: ['--min-score', '0'] },
+    { gate: '--baseline', args: ['--baseline'] },
+  ])('fails $gate when a file stops parsing, and leaves the map alone', async ({ args }) => {
+    const cwd = await copyFixture('hono-basic')
+    const stdout = vi.spyOn(process.stdout, 'write').mockImplementation(() => true)
+    vi.spyOn(process.stderr, 'write').mockImplementation(() => true)
+    await runCommand(map, { rawArgs: ['--cwd', cwd, '--json', '--no-header'] })
+    const committed = await readFile(join(cwd, 'evlog.map.json'), 'utf8')
+    await writeFile(join(cwd, 'src/health.ts'), 'const x = = 1\n')
+    stdout.mockClear()
+
+    await runCommand(map, { rawArgs: ['--cwd', cwd, '--json', '--no-header', ...args] })
+
+    const payload = JSON.parse(stdout.mock.calls.map(([chunk]) => String(chunk)).join('')) as { error?: { code: string, message: string } }
+    expect(payload.error).toMatchObject({ code: 'cli.MAP_PARSE_FAILED', message: 'src/health.ts failed to parse: Unexpected token' })
+    expect(process.exitCode).toBe(1)
+    expect(await readFile(join(cwd, 'evlog.map.json'), 'utf8')).toBe(committed)
+  })
+
+  it('reports an error as JSON under --format json too', async () => {
+    const cwd = join(FIXTURES, 'nuxt-basic')
+    const stdout = vi.spyOn(process.stdout, 'write').mockImplementation(() => true)
+    vi.spyOn(process.stderr, 'write').mockImplementation(() => true)
+
+    await runCommand(map, { rawArgs: ['--cwd', cwd, '--format', 'json', '--no-header', '--no-write', '--min-score', 'abc'] })
+
+    expect(stdout.mock.calls.map(([chunk]) => String(chunk)).join('')).toContain('MAP_INVALID_MIN_SCORE')
+  })
+
+  it('reports an unknown flag as JSON under --format json too', async () => {
+    const stdout = vi.spyOn(process.stdout, 'write').mockImplementation(() => true)
+    vi.spyOn(process.stderr, 'write').mockImplementation(() => true)
+
+    await runCommand(map, { rawArgs: ['--cwd', join(FIXTURES, 'nuxt-basic'), '--format', 'json', '--no-header', '--min-scor', '90'] })
+
+    const payload = JSON.parse(stdout.mock.calls.map(([chunk]) => String(chunk)).join('')) as { error: { code: string } }
+    expect(payload.error.code).toBe('cli.UNKNOWN_FLAG')
+    expect(process.exitCode).toBe(2)
+  })
+
+  it('reads --cwd when it follows a bare --baseline', async () => {
+    const cwd = await copyFixture('nuxt-basic')
+    const stdout = vi.spyOn(process.stdout, 'write').mockImplementation(() => true)
+    vi.spyOn(process.stderr, 'write').mockImplementation(() => true)
+    await runCommand(map, { rawArgs: ['--cwd', cwd, '--json', '--no-header'] })
+    stdout.mockClear()
+
+    await runCommand(map, { rawArgs: ['--json', '--no-header', '--no-write', '--baseline', '--cwd', cwd] })
+
+    const payload = JSON.parse(stdout.mock.calls.map(([chunk]) => String(chunk)).join('')) as { error?: unknown, baseline?: { regressions: unknown[] } }
+    expect(payload.error).toBeUndefined()
+    expect(payload.baseline?.regressions).toEqual([])
+  })
+
+  it('fails --baseline on a regression that lands with a second route of the same method and path', async () => {
+    const cwd = await copyFixture('hono-basic')
+    const stdout = vi.spyOn(process.stdout, 'write').mockImplementation(() => true)
+    vi.spyOn(process.stderr, 'write').mockImplementation(() => true)
+    await runCommand(map, { rawArgs: ['--cwd', cwd, '--json', '--no-header'] })
+    stdout.mockClear()
+
+    const dark = (await readFile(join(cwd, 'src/checkout.ts'), 'utf8')).replace(/^ {2}log\.(?:set|audit)\(.*\n/gm, '')
+    await writeFile(join(cwd, 'src/checkout.ts'), dark)
+    await writeFile(join(cwd, 'src/twin.ts'), dark)
+
+    await runCommand(map, { rawArgs: ['--cwd', cwd, '--json', '--no-header', '--no-write', '--baseline'] })
+
+    const payload = JSON.parse(stdout.mock.calls.map(([chunk]) => String(chunk)).join('')) as { baseline: { regressions: { file: string }[], removed: unknown[] } }
+    expect(payload.baseline.regressions.map(regression => regression.file)).toContain('src/checkout.ts')
+    expect(payload.baseline.removed).toEqual([])
+    expect(process.exitCode).toBe(1)
+  })
+
+  it('exits 2 when the entry point to inspect does not exist', async () => {
+    const cwd = join(FIXTURES, 'nuxt-basic')
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true)
+
+    await runCommand(map, { rawArgs: ['--cwd', cwd, '--no-header', '--no-write', '/api/nope'] })
+
+    expect(stderr.mock.calls.map(([chunk]) => String(chunk)).join('')).toContain('No entry point matches /api/nope')
+    expect(process.exitCode).toBe(2)
   })
 
   it('rejects --min-score before it scans anything, so a bad gate costs nothing', async () => {
@@ -538,7 +705,7 @@ describe('map --format', () => {
     await runCommand(map, { rawArgs: ['--cwd', cwd, '--json', '--limit', value, '--no-header', '--no-write'] })
 
     expect(JSON.parse(out.join('')).error.code).toBe('cli.MAP_INVALID_LIMIT')
-    expect(process.exitCode).toBe(1)
+    expect(process.exitCode).toBe(2)
   })
 
   it('github: paths are rebased on GITHUB_WORKSPACE when the project is a package inside it', async () => {
@@ -568,6 +735,6 @@ describe('map --format', () => {
     await runCommand(map, { rawArgs: ['--cwd', cwd, '--json', '--format', 'github', '--no-header', '--no-write'] })
 
     expect(JSON.parse(out.join('')).error.code).toBe('cli.MAP_FORMAT_CONFLICT')
-    expect(process.exitCode).toBe(1)
+    expect(process.exitCode).toBe(2)
   })
 })

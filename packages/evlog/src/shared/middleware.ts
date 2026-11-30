@@ -1,8 +1,11 @@
 import type { DrainContext, EnrichContext, RedactConfig, RequestLogger, RouteConfig, TailSamplingContext, WideEvent } from '../types'
-import type { AuditableLogger, ForkableLogger } from '../audit'
-import { createRequestLogger, getGlobalDrain, getGlobalPluginRunner, isEnabled, markWideEventDrainStarted, noopLogger, outputWideEvent, shouldKeep } from '../logger'
+import type { AuditableLogger, AuditMethod, ForkableLogger } from '../audit'
+import type { AuditInput } from '../audit-action'
+import { createRequestLogger, getGlobalDrain, getGlobalPluginRunner, isEnabled, noopLogger, outputWideEvent, shouldKeep } from '../logger'
+import type { DrainWindow } from '../logger'
 import { isGloballyRedacted, redactEvent, resolveRedactConfig } from '../redact'
 import { elapsedMs } from '../utils'
+import { deliverBeforeFreeze, deliverPendingDrains } from './shutdown'
 import { extractErrorStatus } from './errors'
 import type { EvlogPlugin, PluginRunner } from './plugin'
 import { createPluginRunner, getEmptyPluginRunner } from './plugin'
@@ -20,7 +23,6 @@ export interface BaseEvlogOptions {
   include?: string[]
   /** Route glob patterns to exclude. Takes precedence over `include`. */
   exclude?: string[]
-  /** Per-route service overrides. */
   routes?: Record<string, RouteConfig>
   /** Drain callback invoked with every emitted event. */
   drain?: (ctx: DrainContext) => void | Promise<void>
@@ -109,6 +111,32 @@ function skippedResult(waitUntil: MiddlewareLoggerOptions['waitUntil']): Middlew
   return { ...noopResult, logger: { ...noopLogger, fork } }
 }
 
+/**
+ * Result for a route the `include` / `exclude` filters leave out. The filters are
+ * for request logs, so `log.audit()` still records: each call emits an event of
+ * its own through the request's enrich and drain.
+ */
+function filteredResult(options: MiddlewareLoggerOptions): MiddlewareLoggerResult {
+  const skipped = skippedResult(options.waitUntil)
+  const requestInfo = { method: options.method, path: options.path, requestId: options.requestId || crypto.randomUUID() }
+  const service = getServiceForPath(options.path, options.routes)
+  const audit = ((input: AuditInput) => {
+    const logger = createRequestLogger(requestInfo, { _deferDrain: true })
+    if (service) logger.set({ service })
+    logger.audit(input)
+    const event = logger.emit()
+    if (event) {
+      // Registered now: `enrich` may await before the drain reaches `waitUntil` itself.
+      const delivery = runEnrichAndDrain(event, options, requestInfo).catch((err) => {
+        console.error('[evlog] audit drain failed:', err)
+      })
+      options.waitUntil?.(delivery)
+    }
+  }) as AuditMethod
+  audit.deny = (reason, input) => audit({ ...input, outcome: 'denied', reason })
+  return { ...skipped, logger: { ...skipped.logger, audit } }
+}
+
 // Memoizes the merged runner per local plugins array (stable across requests
 // because it lives in the middleware factory closure). Invalidated when
 // `initLogger` swaps the global runner, so the merge cost is paid once.
@@ -158,6 +186,7 @@ export async function runEnrichAndDrain(
   requestInfo: EnrichContext['request'],
   responseStatus?: number,
   plugins?: PluginRunner,
+  drainWindow?: DrainWindow,
 ): Promise<void> {
   const runner = plugins ?? resolveMiddlewarePluginRunner(options)
   const resolvedRedact = resolveRedactConfig(options.redact)
@@ -186,7 +215,7 @@ export async function runEnrichAndDrain(
 
   outputWideEvent(emittedEvent)
   publishWideEvent(emittedEvent)
-  markWideEventDrainStarted(emittedEvent)
+  if (drainWindow) drainWindow.started = true
 
   const drain = options.drain ?? getGlobalDrain()
   const hasUserDrain = !!drain
@@ -214,18 +243,12 @@ export async function runEnrichAndDrain(
     }
     const drainPromise = Promise.all(tasks)
     if (options.waitUntil) {
-      extendDeferredDrain(drainPromise, options.waitUntil)
-      // A pipeline drain buffers and returns immediately; extend the runtime's
-      // lifetime until the buffered batch is delivered, not just until push().
-      if (hasUserDrain) {
-        const { settled } = drain as { settled?: () => Promise<void> }
-        if (typeof settled === 'function') {
-          extendDeferredDrain(settled(), options.waitUntil)
-        }
-      }
+      // A pipeline drain only buffers: keep the runtime alive until the request-end flush delivers it.
+      extendDeferredDrain(drainPromise.then(deliverPendingDrains), options.waitUntil)
       return
     }
     await drainPromise
+    await deliverBeforeFreeze()
   }
 }
 
@@ -243,16 +266,17 @@ export function createMiddlewareLogger(options: MiddlewareLoggerOptions): Middle
   const { method, path, requestId, include, exclude, routes, keep } = options
 
   if (!shouldLog(path, include, exclude)) {
-    return skippedResult(options.waitUntil)
+    return filteredResult(options)
   }
 
   const resolvedRequestId = requestId || crypto.randomUUID()
+  const drainWindow: DrainWindow = { started: false }
 
   const logger = createRequestLogger({
     method,
     path,
     requestId: resolvedRequestId,
-  }, { _deferDrain: true })
+  }, { _deferDrain: true, _drainWindow: drainWindow })
 
   const routeService = getServiceForPath(path, routes)
   if (routeService) {
@@ -338,28 +362,32 @@ export function createMiddlewareLogger(options: MiddlewareLoggerOptions): Middle
       ? extractErrorStatus(error)
       : status ?? (requestLogger.getContext().status as number | undefined)
 
-    const tailCtx: TailSamplingContext = {
-      status: resolvedStatus,
-      duration: durationMs,
-      path,
-      method,
-      context: requestLogger.getContext(),
-      shouldKeep: false,
+    let forceKeep: boolean
+    // Only keep hooks read `context`, so the copy is made for them alone.
+    if (keep || pluginRunner.hasKeep) {
+      const tailCtx: TailSamplingContext = {
+        status: resolvedStatus,
+        duration: durationMs,
+        path,
+        method,
+        context: requestLogger.getContext(),
+        shouldKeep: false,
+      }
+      if (keep) {
+        await keep(tailCtx)
+      }
+      if (pluginRunner.hasKeep) {
+        await pluginRunner.runKeep(tailCtx)
+      }
+      forceKeep = tailCtx.shouldKeep || shouldKeep(tailCtx)
+    } else {
+      forceKeep = shouldKeep({ status: resolvedStatus, duration: durationMs, path })
     }
-
-    if (keep) {
-      await keep(tailCtx)
-    }
-    if (pluginRunner.hasKeep) {
-      await pluginRunner.runKeep(tailCtx)
-    }
-
-    const forceKeep = tailCtx.shouldKeep || shouldKeep(tailCtx)
     const emittedEvent = requestLogger.emit({ _forceKeep: forceKeep, _durationMs: durationMs })
 
     if (emittedEvent) {
       if (options.enrich || options.drain || pluginRunner.hasEnrich || pluginRunner.hasDrain || getGlobalDrain() || hasWideEventPublisher()) {
-        await runEnrichAndDrain(emittedEvent, drainOptions, requestInfo, resolvedStatus, pluginRunner)
+        await runEnrichAndDrain(emittedEvent, drainOptions, requestInfo, resolvedStatus, pluginRunner, drainWindow)
       } else {
         outputWideEvent(emittedEvent)
       }

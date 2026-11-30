@@ -62,9 +62,13 @@ The whole flow runs in `/workspace/repo`; nothing ships through the GitHub file 
 2. Edit, then run the checks above. A bug fix commits its failing regression test first, then the fix. For a visual change, start the dev server in the background before the checks (see `before-after`, step 0) so it warms while they run. Before the first check of the session, call `turbo__enable_remote_cache` once, then prefix each check with `TURBO_REMOTE_CACHE_READ_ONLY=true`: turbo reuses the artifacts CI already built, and the template cache covers the rest, so only what the diff affects actually runs.
 3. When a consumer of evlog would notice the change, add a changeset: write `.changeset/<some-name>.md` by hand with the `---` frontmatter naming the package and bump plus a consumer-facing description (`pnpm changeset` is interactive and cannot run here). Look at an existing file in `.changeset/` for the exact shape.
 4. Commit with a Conventional Commits subject: lowercase, a registered scope or none.
-5. **Push the branch with `git__push`.** That tool is the only way code reaches the remote: never the GitHub file API. It refuses `main` and `master`, and only maintainer sessions have it. For a repository other than the home one, `git__checkout` it, `git__install` its dependencies, and pass the same `repository` to `git__push`; the whole flow then runs in that checkout instead of `/workspace/repo`, with no cache, so its checks run cold.
+5. **Push the branch with `git__push`.** That tool is the only way code reaches the remote: never the GitHub file API, and never `git push` through `git__gh`, which refuses it. It refuses `main` and `master`, and only maintainer and schedule sessions have it. It publishes each new commit through GitHub so GitHub signs it, then moves your local branch onto those commits: same files and messages, new shas. Build later commits on top and never amend one already pushed. It refuses symlinks, submodules and executable bits, and every merge commit except one that brings in the default branch or the pull request's protected base branch. It never force-pushes, so a branch already on GitHub cannot be rebased. If it fails partway, call it again: it takes over the commits that reached GitHub and publishes the rest. For a repository other than the home one, clone it with `git__gh` (`gh repo clone <owner>/<repo> /workspace/<owner>/<repo>`), install its dependencies there with `COREPACK_ENABLE_DOWNLOAD_PROMPT=0 nci` in `bash`, and pass the same `repository` to `git__push`; the whole flow then runs in that checkout instead of `/workspace/repo`, with no cache, so its checks run cold.
 6. Open a normal, ready pull request with `github__createPullRequest` only after the local readiness gate is complete: the diff is coherent, required tests and changesets are present, and every applicable local check is green. A draft is not a holding area for unfinished autonomous work; if the gate is incomplete, keep the result local and report the blocker instead.
-7. **Read CI back once it has run.** `Validate PR title` settles in seconds and is the check your own title most often breaks. Fix any required failure before requesting `hugorcd` via `github__requestReviewers`. A reviewer request means Evi considers the pull request mergeable.
+7. **Read CI back once it has run.** `Validate PR title` settles in seconds and is the check your own title most often breaks. Fix any required failure before requesting review from the repository's code owners (`.github/CODEOWNERS`) via `github__requestReviewers` (load it with `eve__search` if it is not listed), never through `git__gh`, which refuses it. If the request fails, report GitHub's own error message. A reviewer request means Evi considers the pull request mergeable.
+
+### Updating a branch that conflicts or fell behind
+
+When a pull request conflicts with its base branch, or someone asks you to update it, merge the base branch into it: `main` for most pull requests, `v3` for 3.0 work. Don't rebase it and don't open a replacement. Fetch both with `git__gh` (`git fetch origin <branch> <base>`), check out the branch with `git checkout -B <branch> origin/<branch>`, then `git merge origin/<base>`. Resolve each conflict by keeping what both sides meant. Regenerate generated files instead of merging them by hand: for `pnpm-lock.yaml`, take the base's copy and run `pnpm install --lockfile-only`. Run the checks, commit the merge, and push it with `git__push`, which publishes it as a signed merge commit. This only works for branches in the repository itself. A fork's branch belongs to its author, so tell them what conflicts instead.
 
 A pull request is not finished when it is open. Before you report it and request review, the local checks are green, CI is green, and you have looked at the rendered result of anything visual. "Lint and typecheck pass" is a claim about the build, not about whether the thing you wrote is correct or reads well.
 
@@ -72,16 +76,17 @@ A pull request is not finished when it is open. Before you report it and request
 
 ## The PR body shows the change
 
-A body that only describes its change in prose is not finished, whatever kind of PR it carries. Show it:
+Every body has the shape in your instructions: **Why** (one or two sentences), **Proof**, **Risk** (one line), **Checks** (one line), then the ELI5 disclosure. Nothing else: no "Summary", "Changes", "Audited and not changed", or file lists the diff already shows. The Proof is:
 
-| Change | Evidence in the body |
+| Change | Proof |
 | --- | --- |
 | New or changed public API | A usage snippet, even for a one-line addition |
-| Bug fix | The input and output before and after, in a fenced or `diff` block |
+| Bug fix | The regression test failing before and passing after, or the input and output before and after, in a fenced or `diff` block |
 | CLI change | The real terminal output, captured while running it |
 | Anything rendered, docs edits included | A `before-after` capture |
+| Refactor, dedupe, removal | The focused test run on the changed files, as captured output |
 
-Prose alone is only for cases where none of these is possible, and the body says so plainly when that is the case. A snippet or captured output is evidence, not filler: the style rule keeps the prose short, not the proof.
+`createPullRequest` and `updatePullRequest` refuse a body with no fenced block, table or image outside the ELI5, a placeholder or TODO, more than 250 words of prose, a missing ELI5 disclosure, or an em dash. The refusal names the problem; fix that and call again. A snippet or captured output is evidence, not filler: the limit counts prose, not proof.
 
 ## Tests
 

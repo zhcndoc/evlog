@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'v
 import Fastify, { type FastifyRequest } from 'fastify'
 import type { ForkableLogger } from '../../src/audit'
 import { initLogger } from '../../src/logger'
-import type { RequestLogger } from '../../src/types'
+import { createDrainPipeline } from '../../src/pipeline'
+import type { DrainContext, RequestLogger } from '../../src/types'
 import { evlog, useLogger } from '../../src/fastify/index'
 import {
   assertDrainCalledWith,
@@ -14,7 +15,7 @@ import {
   waitForDrainCalls,
 } from '../helpers/framework'
 import { defined, getDrainCallArg } from '../helpers/defined'
-import { describeStandardHttpMatrix } from '../helpers/frameworkMatrix'
+import { EXCLUDED_AUDIT_PATH, describeStandardHttpMatrix, recordMatrixAudit } from '../helpers/frameworkMatrix'
 
 describeStandardHttpMatrix({
   name: 'fastify',
@@ -22,6 +23,10 @@ describeStandardHttpMatrix({
     const app = Fastify({ logger: false })
     await app.register(evlog, options)
     app.get('/api/users', () => ({ users: [] }))
+    app.get(EXCLUDED_AUDIT_PATH, () => {
+      recordMatrixAudit(useLogger())
+      return { ok: true }
+    })
     return {
       async fire(req) {
         const res = await app.inject({
@@ -208,6 +213,20 @@ describe('evlog/fastify', () => {
     expect(res.statusCode).toBe(200)
     expect(res.json()).toEqual({ context: {} })
     expect(drain).not.toHaveBeenCalled()
+  })
+
+  it('flushes a buffering drain pipeline when the app closes', async () => {
+    const send = vi.fn()
+    const app = Fastify({ logger: false })
+    await app.register(evlog, { drain: createDrainPipeline<DrainContext>({ batch: { size: 100, intervalMs: 600_000 } })(send) })
+    app.get('/api/users', () => ({ users: [] }))
+
+    await app.inject({ method: 'GET', url: '/api/users' })
+    expect(send).not.toHaveBeenCalled()
+    await app.close()
+
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(defined(send.mock.calls[0], 'send call')[0]).toHaveLength(1)
   })
 
   describe('drain / enrich / keep', () => {

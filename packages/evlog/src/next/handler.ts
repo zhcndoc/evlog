@@ -7,18 +7,15 @@ import type { NextEvlogOptions } from './types'
 import { evlogStorage } from './storage'
 
 interface WithEvlogState {
-  initialized: boolean
   options: NextEvlogOptions
 }
 
 const state: WithEvlogState = {
-  initialized: false,
   options: {},
 }
 
-export function configureHandler(options: NextEvlogOptions): void {
+function configureHandler(options: NextEvlogOptions): void {
   state.options = options
-  state.initialized = true
 
   // Skip if instrumentation register() already configured the logger.
   // Re-initializing would wipe the global drain.
@@ -147,7 +144,6 @@ export function createWithEvlog(options: NextEvlogOptions) {
         return await handler(...args) as Awaited<TReturn>
       }
 
-      // Extract request info from first argument if it's a Request
       const [firstArg] = args
       const isRequest = firstArg instanceof Request
       const request = isRequest ? firstArg : undefined
@@ -164,10 +160,9 @@ export function createWithEvlog(options: NextEvlogOptions) {
       )
 
       if (skipped) {
-        return await handler(...args) as Awaited<TReturn>
+        return await runWith(() => handler(...args)) as Awaited<TReturn>
       }
 
-      // Apply start time from middleware if present
       if (request) {
         const startHeader = request.headers.get('x-evlog-start')
         if (startHeader) {

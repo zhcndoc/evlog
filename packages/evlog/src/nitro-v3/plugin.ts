@@ -1,15 +1,19 @@
 import { definePlugin } from 'nitro'
 import type { CaptureError } from 'nitro/types'
 import type { HTTPEvent } from 'nitro/h3'
+import * as h3 from 'nitro/h3'
 import { parseURL } from 'ufo'
-import { createRequestLogger, getGlobalDrain, getGlobalPluginRunner, initLogger, isEnabled, markWideEventDrainStarted, outputWideEvent } from '../logger'
+import { createRequestLogger, getGlobalDrain, getGlobalPluginRunner, initLogger, isEnabled, outputWideEvent } from '../logger'
+import type { DrainWindow } from '../logger'
 import { registerPrettyErrorSnippetReader } from '../shared/pretty-error'
 import { readCodeSnippetFromDisk } from '../shared/pretty-error-snippet.node'
 import { enrichErrorStackForDev } from '../shared/enrich-error-stack.node'
 import { shouldLog, getServiceForPath, extractErrorStatus } from '../nitro'
 import { extendDeferredDrain } from '../nitro/deferred-drain'
 import { normalizeRedactConfig } from '../redact'
+import { shouldDeferEmitForResponse } from '../shared/streamResponse'
 import { evlogFileConfigPlugins, flushEvlogFileConfigDrain, withEvlogFileConfig } from '../shared/fileConfig'
+import { deliverBeforeFreeze, deliverPendingDrains, detectServerlessPlatform, flushPendingDrains, hasPendingDrains } from '../shared/shutdown'
 import { resolveEvlogConfigForNitroPlugin, setActiveNitroRuntime } from '../shared/nitroConfigBridge'
 import type { EnrichContext, RequestLogger, TailSamplingContext, WideEvent } from '../types'
 import { elapsedMs, filterSafeHeaders } from '../utils'
@@ -45,6 +49,11 @@ function resolveRequestId(event: HTTPEvent, ctx: Record<string, unknown>): strin
     if (cfRay) requestIdOverride = cfRay
   }
   return requestIdOverride || ctx.requestId as string | undefined || crypto.randomUUID()
+}
+
+/** Route filters are for request logs: a request that recorded an audit still emits it. */
+function shouldEmitRequest(ctx: { _evlogShouldEmit?: unknown }, log: RequestLogger): boolean {
+  return ctx._evlogShouldEmit === true || log.getContext().audit !== undefined
 }
 
 // eslint-disable-next-line max-params
@@ -85,7 +94,10 @@ function getSafeRequestHeaders(event: HTTPEvent): Record<string, string> {
   return filterSafeHeaders(headers)
 }
 
-function getSafeResponseHeaders(res: Response): Record<string, string> | undefined {
+/** The status and headers a response was sent with, read before the body is sent. */
+type SentResponse = Pick<Response, 'status' | 'headers'>
+
+function getSafeResponseHeaders(res: SentResponse): Record<string, string> | undefined {
   const headers: Record<string, string> = {}
   res.headers.forEach((value, key) => {
     headers[key] = value
@@ -96,7 +108,7 @@ function getSafeResponseHeaders(res: Response): Record<string, string> | undefin
 
 function buildHookContext(
   event: HTTPEvent,
-  res?: Response,
+  res?: SentResponse,
 ): Omit<EnrichContext, 'event'> {
   const { pathname } = parseURL(event.req.url)
   const responseHeaders = res ? getSafeResponseHeaders(res) : undefined
@@ -135,6 +147,9 @@ async function callDrainHook(
           console.error('[evlog] drain failed:', err)
         }),
       )
+    } else if (hasPendingDrains()) {
+      // hookable 6 returns undefined when every hook is synchronous, such as a pipeline that only buffered.
+      drainTasks.push(Promise.resolve())
     }
   } catch (err) {
     console.error('[evlog] drain failed:', err)
@@ -148,19 +163,20 @@ async function callDrainHook(
   if (drainTasks.length === 0) return
   const drainPromise = Promise.all(drainTasks)
 
-  // deferDrain: never block Nitro Node responses; extend lifetime on Cloudflare only.
+  // deferDrain: never block Nitro Node responses; extend lifetime only where the runtime freezes after the response.
   if (options?.deferDrain) {
-    const waitUntil = globalThis.navigator?.userAgent === 'Cloudflare-Workers' && typeof event.req.waitUntil === 'function'
+    const waitUntil = detectServerlessPlatform() !== undefined && typeof event.req.waitUntil === 'function'
       ? event.req.waitUntil.bind(event.req)
       : undefined
-    extendDeferredDrain(drainPromise, waitUntil)
+    extendDeferredDrain(waitUntil ? drainPromise.then(deliverPendingDrains) : drainPromise, waitUntil)
     return
   }
 
   if (typeof event.req.waitUntil === 'function') {
-    event.req.waitUntil(drainPromise)
+    event.req.waitUntil(drainPromise.then(deliverPendingDrains))
   } else {
     await drainPromise
+    await deliverBeforeFreeze()
   }
 }
 
@@ -169,7 +185,7 @@ async function callEnrichAndDrain(
   hooks: Hooks,
   emittedEvent: WideEvent | null,
   event: HTTPEvent,
-  res?: Response,
+  res?: SentResponse,
   options?: { deferDrain?: boolean },
 ): Promise<void> {
   if (!emittedEvent) return
@@ -189,7 +205,8 @@ async function callEnrichAndDrain(
   }
 
   outputWideEvent(emittedEvent)
-  markWideEventDrainStarted(emittedEvent)
+  const drainWindow = getContext(event)._evlogDrainWindow as DrainWindow | undefined
+  if (drainWindow) drainWindow.started = true
 
   await callDrainHook(hooks, emittedEvent, event, hookContext, options)
 }
@@ -230,6 +247,7 @@ export default definePlugin(async (nitroApp) => {
 
   const hooks = nitroApp.hooks as unknown as Hooks
   hooks.hook('close', flushEvlogFileConfigDrain)
+  hooks.hook('close', () => flushPendingDrains())
 
   // When globally disabled, createRequestLogger returns a no-op logger — still
   // attach it so handlers can call useLogger without throwing.
@@ -258,13 +276,14 @@ export default definePlugin(async (nitroApp) => {
     // Store start time for duration calculation in tail sampling
     ctx._evlogStartTime = Date.now()
 
+    const drainWindow: DrainWindow = { started: false }
+    ctx._evlogDrainWindow = drainWindow
     const log = createRequestLogger({
       method: event.req.method,
       path: pathname,
       requestId: resolveRequestId(event, ctx),
-    }, { _deferDrain: true })
+    }, { _deferDrain: true, _drainWindow: drainWindow })
 
-    // Apply route-based service configuration if a matching route is found
     const routeService = getServiceForPath(pathname, evlogConfig?.routes)
     if (routeService) {
       log.set({ service: routeService })
@@ -286,29 +305,36 @@ export default definePlugin(async (nitroApp) => {
   hooks.hook('response', async (res, event) => {
     const ctx = event.req.context
     // Skip if already emitted by error hook or route was filtered out
-    if (ctx?._evlogEmitted || ctx?._evlogEmitting || !ctx?._evlogShouldEmit) return
+    if (!ctx || ctx._evlogEmitted || ctx._evlogEmitting) return
 
     const log = ctx.log as RequestLogger | undefined
-    if (!log) return
+    if (!log || !shouldEmitRequest(ctx, log)) return
+
+    const captured = ctx.nitro?.errors?.at(-1)?.error
+    if (captured) recordError(log, captured)
 
     // Nitro does not await error hooks, so an earlier async hook can delay ours.
     ctx._evlogEmitting = true
-    try {
-      const captured = ctx.nitro?.errors?.at(-1)?.error
-      if (captured) recordError(log, captured)
-
-      // Streaming responses (SSE, NDJSON, chunked) emit at header time: h3 v2's
-      // `onResponse` hook cannot swap the outgoing response (`H3Event.res` is a
-      // getter-only accessor, and `toResponse` sends the original response no
-      // matter what the hook does), so wrapping the body here would only lock the
-      // original stream and break the response. Stream-lifetime metrics are not
-      // observable from this hook.
-      log.set({ status: res.status })
-      const emittedEvent = await emitWithTailSampling(hooks, log, event, res.status, ctx)
-      await callEnrichAndDrain(hooks, emittedEvent, event, res)
-    } finally {
-      delete ctx._evlogEmitting
+    const emit = async (sent: SentResponse) => {
+      try {
+        log.set({ status: sent.status })
+        const emittedEvent = await emitWithTailSampling(hooks, log, event, sent.status, ctx)
+        await callEnrichAndDrain(hooks, emittedEvent, event, sent)
+      } finally {
+        delete ctx._evlogEmitting
+      }
     }
+
+    // A streamed body emits once it ends or the client leaves; `_evlogEmitting` stays set so a
+    // mid-stream error is recorded, not emitted. h3 before 2.0.1 has no `onDispose`: header-time emit.
+    if ('onDispose' in h3 && shouldDeferEmitForResponse(res)) {
+      // srvx's Node response drops its status and headers once sent: copy them now.
+      const sent = { status: res.status, headers: new Headers(res.headers) }
+      h3.onDispose(event, () => emit(sent))
+      return
+    }
+
+    await emit(res)
   })
 
   hooks.hook('error', async (error, { event }) => {
@@ -316,9 +342,8 @@ export default definePlugin(async (nitroApp) => {
     const e = event as HTTPEvent
 
     const ctx = e.req.context
-    if (!ctx?._evlogShouldEmit) return
-    const log = ctx.log as RequestLogger | undefined
-    if (!log || ctx._evlogEmitted) return
+    const log = ctx?.log as RequestLogger | undefined
+    if (!ctx || !log || ctx._evlogEmitted || !shouldEmitRequest(ctx, log)) return
 
     // A delayed hook must not replace a newer error already captured for this request.
     const errors = ctx.nitro?.errors

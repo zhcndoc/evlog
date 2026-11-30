@@ -1,10 +1,11 @@
 import http from 'node:http'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi, onTestFinished } from 'vitest'
 import express from 'express'
 import request from 'supertest'
 import { initLogger } from '../../src/logger'
 import type { RequestLogger } from '../../src/types'
 import { evlog, useLogger } from '../../src/express/index'
+import { createDrainPipeline } from '../../src/pipeline'
 import {
   assertDrainCalledWith,
   assertEnrichBeforeDrain,
@@ -15,7 +16,7 @@ import {
   waitForDrainCalls,
 } from '../helpers/framework'
 import { defined, getDrainCallArg } from '../helpers/defined'
-import { describeStandardHttpMatrix } from '../helpers/frameworkMatrix'
+import { EXCLUDED_AUDIT_PATH, describeStandardHttpMatrix, recordMatrixAudit } from '../helpers/frameworkMatrix'
 
 describeStandardHttpMatrix({
   name: 'express',
@@ -23,6 +24,10 @@ describeStandardHttpMatrix({
     const app = express()
     app.use(evlog(options))
     app.get('/api/users', (_req, res) => res.json({ users: [] }))
+    app.get(EXCLUDED_AUDIT_PATH, (_req, res) => {
+      recordMatrixAudit(useLogger())
+      res.json({ ok: true })
+    })
     return Promise.resolve({
       async fire(req) {
         const method = (req.method || 'GET').toLowerCase()
@@ -106,18 +111,21 @@ describe('evlog/express', () => {
     })
   })
 
-  it('skips routes not matching include patterns', async () => {
+  it('emits nothing for routes not matching include patterns', async () => {
+    const { drain } = createPipelineSpies()
     const app = express()
-    app.use(evlog({ include: ['/api/**'] }))
-
-    let logValue: unknown = 'untouched'
-    app.get('/health', (req, res) => {
-      logValue = req.log
+    app.use(evlog({ include: ['/api/**'], drain }))
+    app.get('/health', (_req, res) => {
+      useLogger().set({ probe: true })
       res.json({ ok: true })
     })
+    app.get('/api/sentinel', (_req, res) => res.json({ ok: true }))
 
-    await request(app).get('/health')
-    expect(logValue).toBeUndefined()
+    await request(app).get('/health').expect(200)
+    await request(app).get('/api/sentinel')
+    await waitForDrainCalls(drain)
+
+    expect(drain.mock.calls.map(call => getDrainCallArg(call).event.path)).toEqual(['/api/sentinel'])
   })
 
   it('logs routes matching include patterns', async () => {
@@ -147,18 +155,21 @@ describe('evlog/express', () => {
     assertHttpEventEmitted(drain, { path: '/api/checkout', method: 'POST' })
   })
 
-  it('excludes routes matching exclude patterns', async () => {
+  it('emits nothing for routes matching exclude patterns', async () => {
+    const { drain } = createPipelineSpies()
     const app = express()
-    app.use(evlog({ exclude: ['/_internal/**'] }))
-
-    let logValue: unknown = 'untouched'
-    app.get('/_internal/probe', (req, res) => {
-      logValue = req.log
+    app.use(evlog({ exclude: ['/_internal/**'], drain }))
+    app.get('/_internal/probe', (_req, res) => {
+      useLogger().set({ probe: true })
       res.json({ ok: true })
     })
+    app.get('/api/sentinel', (_req, res) => res.json({ ok: true }))
 
-    await request(app).get('/_internal/probe')
-    expect(logValue).toBeUndefined()
+    await request(app).get('/_internal/probe').expect(200)
+    await request(app).get('/api/sentinel')
+    await waitForDrainCalls(drain)
+
+    expect(drain.mock.calls.map(call => getDrainCallArg(call).event.path)).toEqual(['/api/sentinel'])
   })
 
   describe('drain / enrich / keep', () => {
@@ -463,5 +474,31 @@ describe('evlog/express', () => {
       expect(ctx.event.connectionClosed).toBe(true)
       expect(ctx.event.path).toBe('/api/slow')
     })
+  })
+})
+
+describe('evlog/express on Vercel', () => {
+  it('registers the request-end flush with the Vercel request context waitUntil', async () => {
+    vi.stubEnv('VERCEL', '1')
+    const context = Symbol.for('@vercel/request-context')
+    const waitUntil = vi.fn()
+    ;(globalThis as Record<symbol, unknown>)[context] = { get: () => ({ waitUntil }) }
+    onTestFinished(() => {
+      vi.unstubAllEnvs()
+      delete (globalThis as Record<symbol, unknown>)[context]
+    })
+    initLogger({ silent: true, _suppressDrainWarning: true } as Parameters<typeof initLogger>[0])
+    const send = vi.fn().mockResolvedValue(undefined)
+    const drain = createDrainPipeline({ batch: { size: 50, intervalMs: 60_000 } })(send)
+    const app = express()
+    app.use(evlog({ drain }))
+    app.get('/api/orders', (_req, res) => res.json({ ok: true }))
+
+    await request(app).get('/api/orders').expect(200)
+
+    await vi.waitFor(() => expect(waitUntil).toHaveBeenCalledOnce())
+    await waitUntil.mock.calls[0]?.[0]
+    expect(send).toHaveBeenCalledOnce()
+    expect(drain.pending).toBe(0)
   })
 })

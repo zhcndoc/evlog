@@ -9,6 +9,7 @@
 ```bash
 npx evlog map --no-write
 npx evlog map <file> --no-write   # 单个入口点的建议形式
+npx evlog map "GET /users/:id" --no-write   # one route of a file that registers several
 ```
 
 **要求**（将分数移至下方的反模式）：

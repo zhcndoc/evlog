@@ -4,13 +4,16 @@ import { telemetry } from '@evlog/telemetry'
 import { EvlogError } from 'evlog'
 import type { WideEvent } from 'evlog'
 import { readFsLogs, tailFsLogs } from 'evlog/fs'
+import type { EvaluateFn } from '@evlog/signals'
 import type { CliContext } from '../core/context'
 import { createStyle, EXIT_FAIL, EXIT_USAGE } from '../core/output'
 import { defineEvlogCommand } from '../lib/command'
 import { loadCliConfig } from '../lib/config'
 import { cliErrors } from '../lib/errors'
-import { buildQuery, computeStats, select } from '../lib/logs/query'
-import type { LogsArgs, LogsQuery } from '../lib/logs/query'
+import { flagValues } from '../lib/flags'
+import { askEvents, estimateAsk } from '../lib/logs/ask'
+import { buildQuery, createSelection, timeOf } from '../lib/logs/query'
+import type { LogsArgs, LogsQuery, Selected } from '../lib/logs/query'
 import { formatLine, formatLogsReport, SOURCE } from '../lib/logs/render'
 import type { LogsResult, Sourced } from '../lib/logs/render'
 import { findConfiguredFsDrain, findLogsSink, prettyPath, resolveProject } from '../lib/project'
@@ -78,6 +81,10 @@ export interface RunLogsOptions {
   fetchFn?: typeof fetch
   /** How often a followed `--url` is re-read. The endpoint is a snapshot, so there is nothing to wait on. */
   pollIntervalMs?: number
+  /** Replace the model call `--ask` makes. */
+  evaluate?: EvaluateFn
+  /** With `--ask`: count the calls and tokens instead of making them. */
+  dryRun?: boolean
 }
 
 function tag(event: WideEvent, name: string | undefined): Sourced {
@@ -99,14 +106,15 @@ async function fetchEvents(url: string, fetchFn: typeof fetch, signal?: AbortSig
   return events as WideEvent[]
 }
 
-const timeOf = (event: WideEvent): number => Date.parse(event.timestamp) || 0
-
 /** Read the events the query asks for. Pure with respect to the context: nothing is written. */
 export async function runLogs(ctx: CliContext, args: LogsArgs, options: RunLogsOptions = {}): Promise<LogsResult> {
   /* `logs.dir` and `logs.limit` stand in for the flags, so a project that
      writes somewhere unusual is read without passing `--dir` every time. */
   const config = loadCliConfig(await resolveProject(ctx.cwd))
   const query = buildQuery(args, options.now, config?.logs.limit)
+  const question = args.ask?.trim() || undefined
+  if (question && options.follow) throw cliErrors.LOGS_ASK_UNSUPPORTED({ with: '--follow' })
+  if (question && query.view === 'stats') throw cliErrors.LOGS_ASK_UNSUPPORTED({ with: 'the stats view' })
   const dir = options.dir ?? config?.logs.dir
   const fetchFn = options.fetchFn ?? fetch
   const inRange = (event: WideEvent): boolean => {
@@ -117,31 +125,41 @@ export async function runLogs(ctx: CliContext, args: LogsArgs, options: RunLogsO
     return query.filter(event)
   }
 
-  let all: Sourced[]
+  /* The endpoint answers with every event at once, so those are in memory
+     either way; the files are read one event at a time. */
+  let fetched: WideEvent[] = []
+  let selected: Selected<Sourced>
   let sources: string[]
   if (options.url) {
-    all = (await fetchEvents(options.url, fetchFn, options.signal)).filter(inRange)
+    fetched = (await fetchEvents(options.url, fetchFn, options.signal)).filter(inRange)
+    const selection = createSelection<Sourced>(query)
+    for (const event of fetched) selection.add(event)
+    selected = selection.done()
     sources = [options.url]
   } else {
     const found = await resolveLogsSources(ctx, dir)
     if (!options.follow && !found.some(source => existsSync(source.dir))) throw cliErrors.LOGS_NO_SINK({ cwd: ctx.cwd })
-    all = []
+    const selection = createSelection<Sourced>(query, found.length > 1)
     for (const source of found) {
       for await (const event of readFsLogs({ dir: source.dir, since: query.since, until: query.until, level: query.level, filter: query.filter })) {
-        all.push(tag(event, found.length > 1 ? source.name : undefined))
+        selection.add(tag(event, found.length > 1 ? source.name : undefined))
       }
     }
-    if (found.length > 1) all.sort((a, b) => timeOf(a) - timeOf(b))
+    selected = selection.done()
     sources = found.map(source => prettyPath(ctx.cwd, source.dir))
   }
-  const result: LogsResult = { sources, query, matched: all.length, events: select(all, query), all }
+  const result: LogsResult = { sources, query, ...selected }
+  /* Asked after selection, so the model sees at most `--limit` events: the
+     filters narrow for free, the question ranks what is left. */
+  if (question && options.dryRun) result.estimated = { question, estimate: estimateAsk(result.events, question) }
+  else if (question) result.asked = { question, ...await askEvents(result.events, question, { evaluate: options.evaluate, model: args.model?.trim() || undefined }) }
 
   if (options.follow) {
     /* `tail -f` shows the end of the file before it waits, and the caller only
        renders what it is handed, so the events already found go through the
        same path as the ones still to come. */
     for (const event of result.events) options.onEvent?.(event)
-    if (options.url) await followUrl(options.url, all, inRange, options)
+    if (options.url) await followUrl(options.url, fetched, inRange, options)
     else await followDirs(await resolveLogsSources(ctx, dir), query, options)
   }
   return result
@@ -224,6 +242,35 @@ async function followUrl(url: string, shown: WideEvent[], inRange: (event: WideE
 }
 
 /**
+ * What `evlog logs` reports: how the reader was used, never what it read.
+ *
+ * The view is one of this CLI's own ids; the rest is counts and booleans. No
+ * event, field name, filter value, path or URL.
+ */
+function logsTelemetryFields(
+  result: Pick<LogsResult, 'matched' | 'sources' | 'asked' | 'estimated'> & { query: Pick<LogsResult['query'], 'view' | 'where'> },
+  run: { follow: boolean, url: boolean },
+): Record<string, boolean | number | string> {
+  return {
+    logsView: result.query.view,
+    logsFollow: run.follow,
+    logsEvents: result.matched,
+    logsWhere: result.query.where.length,
+    logsSources: result.sources.length,
+    logsUrl: run.url,
+    logsAsk: result.asked !== undefined || result.estimated !== undefined,
+  }
+}
+
+/** Every field {@link logsTelemetryFields} can emit — used to keep the ingest allowlist in step. */
+export function logsTelemetryFieldNames(): string[] {
+  return Object.keys(logsTelemetryFields(
+    { query: { view: 'recent', where: [] }, matched: 0, sources: [] },
+    { follow: false, url: false },
+  ))
+}
+
+/**
  * `evlog logs` — the wide events the app wrote, from the terminal.
  * Logic lives in {@link runLogs}; this file owns the citty surface.
  */
@@ -242,8 +289,11 @@ export default defineEvlogCommand('logs', {
     limit: { type: 'string', description: 'Most events to show (default 50)' },
     dir: { type: 'string', description: 'Log directory (default: the project\'s .evlog/logs, or every app\'s in a workspace)' },
     url: { type: 'string', description: 'Read the memory drain\'s dev endpoint instead of files (a JSON array of events)' },
+    ask: { type: 'string', description: 'Rank the selected events by a yes/no question a decision model answers (needs @evlog/signals and ai)' },
+    model: { type: 'string', description: 'The decision model --ask uses, as an AI Gateway id (default: the @evlog/signals default)' },
+    dryRun: { type: 'boolean', description: 'With --ask: print how many model calls and input tokens it would take, and send nothing' },
   },
-  async run({ args, cli, ui }) {
+  async run({ args, rawArgs, cli, ui }) {
     const style = createStyle(cli)
     const controller = new AbortController()
     const stop = (): void => controller.abort()
@@ -251,10 +301,11 @@ export default defineEvlogCommand('logs', {
 
     let result: LogsResult
     try {
-      result = await runLogs(cli, args as LogsArgs, {
+      result = await runLogs(cli, { ...(args as LogsArgs), where: flagValues(rawArgs, 'where') }, {
         dir: args.dir,
         url: args.url,
         follow: args.follow,
+        dryRun: args.dryRun,
         signal: controller.signal,
         onEvent: (event) => {
           if (args.json) ui.stdout(JSON.stringify(event))
@@ -264,12 +315,13 @@ export default defineEvlogCommand('logs', {
       })
     } catch (error) {
       if (error instanceof EvlogError) {
+        telemetry.fail(error.code)
         ui.done({
           jsonMode: args.json,
           json: { error: { code: error.code, message: error.message, why: error.why, fix: error.fix } },
           human: error.fix ? `${error.message}\n→ ${error.fix}` : error.message,
         })
-        const failed = error.code === cliErrors.LOGS_NO_SINK.code || error.code === cliErrors.LOGS_URL_UNREACHABLE.code
+        const failed = error.code === cliErrors.LOGS_NO_SINK.code || error.code === cliErrors.LOGS_URL_UNREACHABLE.code || error.code === cliErrors.LOGS_ASK_UNAVAILABLE.code || error.code === cliErrors.LOGS_ASK_FAILED.code
         ui.exit(failed ? EXIT_FAIL : EXIT_USAGE)
         return
       }
@@ -278,14 +330,7 @@ export default defineEvlogCommand('logs', {
       process.off('SIGINT', stop)
     }
 
-    telemetry.set({
-      logsView: result.query.view,
-      logsFollow: args.follow === true,
-      logsEvents: result.matched,
-      logsWhere: result.query.where.length,
-      logsSources: result.sources.length,
-      logsUrl: args.url !== undefined,
-    } as unknown as Record<string, boolean | number>)
+    telemetry.set(logsTelemetryFields(result, { follow: args.follow === true, url: args.url !== undefined }) as unknown as Record<string, boolean | number>)
 
     /* While following, the one-shot part was already streamed line by line
        before the tail started, so the report is only for the one-shot run. */
@@ -297,9 +342,15 @@ export default defineEvlogCommand('logs', {
         view: result.query.view,
         count: result.events.length,
         matched: result.matched,
-        ...(result.query.view === 'stats' ? { stats: computeStats(result.all) } : { events: result.events }),
+        ...(result.stats
+          ? { stats: result.stats }
+          : result.estimated
+            ? result.estimated
+            : result.asked
+              ? { question: result.asked.question, answers: result.asked.answered, shared: result.asked.shared, signals: result.asked.stats }
+              : { events: result.events }),
       },
-      human: formatLogsReport(cli, result),
+      human: args.json ? undefined : formatLogsReport(cli, result),
     })
   },
 })

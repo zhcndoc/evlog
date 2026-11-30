@@ -56,18 +56,36 @@ const MAX_TIME_RATIO = 24
 const MIN_SAMPLE_MS = 1
 /** Safety valve for a clock that does not advance: stop repeating after this many calls. */
 const MAX_SAMPLE_CALLS = 100_000
+/**
+ * A ratio over {@link MAX_TIME_RATIO} is measured again up to this many times in
+ * total before it fails. Quadratic work misses the ratio on every measurement;
+ * a pause that lands on one long sample does not repeat.
+ */
+const MAX_ATTEMPTS = 3
 /** Hang / ReDoS backstop on the long input. Linear work of a ~64k string stays well under this; a quadratic scan does not. */
 const LINEAR_TIME_BUDGET_MS = 2_000
 
-/** Average ms per call, repeating `fn` until {@link MIN_SAMPLE_MS} has elapsed. */
+/**
+ * CPU time the calling thread has used, in ms. Wall time also counts the time
+ * the scheduler hands the core to other processes, and process CPU time also
+ * counts V8's GC and compiler threads; either can land on the long run alone
+ * and skew the ratio. Node before 22.19 has no `threadCpuUsage()` and falls
+ * back to process CPU time.
+ */
+function cpuMs(): number {
+  const { user, system } = process.threadCpuUsage?.() ?? process.cpuUsage()
+  return (user + system) / 1_000
+}
+
+/** Average CPU ms per call, repeating `fn` until {@link MIN_SAMPLE_MS} has elapsed. */
 function perCallMs(fn: () => unknown): number {
-  const start = performance.now()
+  const start = cpuMs()
   let calls = 0
   let elapsed = 0
   do {
     fn()
     calls++
-    elapsed = performance.now() - start
+    elapsed = cpuMs() - start
   } while (elapsed < MIN_SAMPLE_MS && calls < MAX_SAMPLE_CALLS)
   return elapsed / calls
 }
@@ -85,24 +103,28 @@ function fastestPerCallMs(fn: () => unknown, runs = 3): number {
 /**
  * Assert `fn` stays linear in input length. `build(n)` returns the adversarial
  * input at scale `n`; both sizes must have the same shape, which a prefix of
- * the long input does not guarantee. Times `build(1)` and `build(8)`, each as
- * the fastest per-call average. The longer run may be at most 24x the shorter;
- * a 2 s cap on the long run catches a hang that is already slow at scale 1.
+ * the long input does not guarantee. Times `build(1)` and `build(8)` in the
+ * calling thread's CPU time, each as the fastest per-call average. The longer
+ * run may be at most 24x the shorter, on at least one of three measurements; a
+ * 2 s cap on the long run catches a hang that is already slow at scale 1.
  *
  * @example
  * ```ts
  * expectLinearTime(value => redactEvent({ input: value }, config), n => 'ghp_'.repeat(2_048 * n))
  * ```
  */
-export function expectLinearTime(fn: (input: string) => unknown, build: (n: number) => string, label?: string): void {
+export function expectLinearTime<T = string>(fn: (input: T) => unknown, build: (n: number) => T, label?: string): void {
   const short = build(1)
   const long = build(SIZE_RATIO)
-  const shortMs = fastestPerCallMs(() => fn(short))
-  const longMs = fastestPerCallMs(() => fn(long))
-  const detail = `${longMs.toFixed(1)}ms / ${shortMs.toFixed(1)}ms`
-  const named = label ? `${label} (${detail})` : detail
-  expect(longMs, named).toBeLessThan(LINEAR_TIME_BUDGET_MS)
-  expect(longMs / shortMs, named).toBeLessThan(MAX_TIME_RATIO)
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    const shortMs = fastestPerCallMs(() => fn(short))
+    const longMs = fastestPerCallMs(() => fn(long))
+    const detail = `${longMs.toFixed(1)}ms / ${shortMs.toFixed(1)}ms`
+    const named = label ? `${label} (${detail})` : detail
+    expect(longMs, named).toBeLessThan(LINEAR_TIME_BUDGET_MS)
+    if (longMs / shortMs < MAX_TIME_RATIO) return
+    if (attempt === MAX_ATTEMPTS) expect(longMs / shortMs, named).toBeLessThan(MAX_TIME_RATIO)
+  }
 }
 
 /**

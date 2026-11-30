@@ -1,7 +1,3 @@
-import type { GitHubChannelCredentials } from 'eve/channels/github'
-import type { SandboxNetworkPolicy } from 'eve/sandbox'
-import { eviErrors } from '../errors'
-
 const PROTECTED_BRANCHES = new Set(['main', 'master'])
 
 /**
@@ -34,26 +30,4 @@ export function validatePushBranch(branch: string): string | null {
     return `Direct pushes to ${branch} are not allowed. Push a feature branch and open a pull request.`
   }
   return null
-}
-
-/**
- * Firewall policy that brokers the installation token onto egress to
- * github.com only, mirroring the shape eve's own channel checkout uses. The
- * token never enters the sandbox process. `"*": []` keeps general egress open.
- */
-export function pushBrokerPolicy(installationToken: string): SandboxNetworkPolicy {
-  const authorization = `Basic ${Buffer.from(`x-access-token:${installationToken}`).toString('base64')}`
-  return {
-    allow: {
-      'github.com': [{ transform: [{ headers: { Authorization: authorization } }] }],
-      '*': [],
-    },
-  }
-}
-
-/** Resolves the Connect-managed installation token, minting when it is lazy. */
-export async function mintInstallationToken(credentials: GitHubChannelCredentials): Promise<string> {
-  const token = credentials.installationToken
-  if (token === undefined) throw eviErrors.GITHUB_NO_INSTALLATION_TOKEN()
-  return typeof token === 'function' ? await token() : token
 }

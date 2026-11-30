@@ -263,9 +263,7 @@ export interface TailSamplingContext {
   status?: number
   /** Request duration in milliseconds (raw number) */
   duration?: number
-  /** Request path */
   path?: string
-  /** HTTP method */
   method?: string
   /** Full accumulated context from the request logger */
   context: Record<string, unknown>
@@ -283,7 +281,6 @@ export interface TailSamplingContext {
 export interface EnrichContext {
   /** The emitted wide event (mutable). */
   event: WideEvent
-  /** Request metadata (if available) */
   request?: {
     method?: string
     path: string
@@ -291,7 +288,6 @@ export interface EnrichContext {
   }
   /** Safe HTTP request headers (sensitive headers filtered out) */
   headers?: Record<string, string>
-  /** Optional response metadata */
   response?: {
     status?: number
     headers?: Record<string, string>
@@ -303,9 +299,7 @@ export interface EnrichContext {
  * Contains the complete wide event and request metadata for external transport.
  */
 export interface DrainContext {
-  /** The complete wide event to drain */
   event: WideEvent
-  /** Request metadata (if available) */
   request?: {
     method?: string
     path?: string
@@ -315,10 +309,24 @@ export interface DrainContext {
   headers?: Record<string, string>
 }
 
-/**
- * Sampling configuration for filtering logs
- */
 export interface SamplingConfig {
+  /**
+   * Severity floor for wide events (`createLogger().emit()`, framework middleware).
+   * Events below it are dropped before `keep` and `rates` are checked, so a `keep`
+   * rule or callback cannot bring them back. `error`, `fatal` and audit events are
+   * never dropped by this floor (error events still go through `rates`).
+   * Independent of the top-level `minLevel`, which governs the global `log` API.
+   *
+   * @example
+   * ```ts
+   * sampling: {
+   *   minLevel: 'warn',            // Drop trace, debug and info wide events
+   *   keep: [{ duration: 1000 }],  // Does not rescue an info event
+   * }
+   * ```
+   */
+  minLevel?: Exclude<LogLevel, 'error' | 'fatal'>
+
   /**
    * Sampling rates per log level (head sampling).
    * Values are percentages from 0 to 100.
@@ -361,9 +369,6 @@ export interface SamplingConfig {
   keep?: TailSamplingCondition[]
 }
 
-/**
- * Route-based service configuration
- */
 export interface RouteConfig {
   /** Service name to use for routes matching this pattern */
   service: string
@@ -375,7 +380,6 @@ export interface RouteConfig {
 export interface EnvironmentContext {
   /** Service name (auto-detected from package.json or configurable) */
   service: string
-  /** Environment: 'development', 'production', 'test', etc. */
   environment: 'development' | 'production' | 'test' | string
   /** Application version (auto-detected from package.json) */
   version?: string
@@ -385,9 +389,6 @@ export interface EnvironmentContext {
   region?: string
 }
 
-/**
- * Logger configuration options
- */
 export interface LoggerConfig {
   /**
    * Enable or disable all logging globally.
@@ -395,7 +396,6 @@ export interface LoggerConfig {
    * @default true
    */
   enabled?: boolean
-  /** Environment context overrides */
   env?: Partial<EnvironmentContext>
   /** Enable pretty printing (auto-detected: true in dev, false in prod) */
   pretty?: boolean
@@ -404,11 +404,10 @@ export interface LoggerConfig {
    * @default 'evlog' when pretty in development
    */
   dev?: DevTerminalInput
-  /** Sampling configuration for filtering logs */
   sampling?: SamplingConfig
   /**
    * Minimum severity for the global `log` API (tagged and object form).
-   * Does not apply to `createLogger().emit()` / request wide events (use `sampling` for volume).
+   * Does not apply to `createLogger().emit()` / request wide events (use `sampling.minLevel` for a floor, `sampling.rates` for volume).
    * Order: trace < debug < info < warn < error < fatal.
    * @default 'debug' (all levels)
    */
@@ -485,9 +484,6 @@ export interface LoggerConfig {
    * const drain = pipeline(createAxiomDrain({ dataset: 'logs', token: '...' }))
    *
    * initLogger({ drain })
-   *
-   * // Flush on shutdown
-   * process.on('beforeExit', () => drain.flush())
    * ```
    */
   drain?: (ctx: DrainContext) => void | Promise<void>
@@ -520,14 +516,6 @@ export interface LoggerConfig {
   _suppressDrainWarning?: boolean
 }
 
-/**
- * Audit actor — who initiated the action.
- *
- * `type` covers the most common actor families. `id` is required and should be
- * a stable identifier (user id, service name, API key id, agent id). `model`,
- * `tools`, `reason`, and `promptId` are filled when `type === 'agent'` and
- * mirror the AI SDK fields already used by `evlog/ai`.
- */
 /** Relative importance of an audit action for alerting and review prioritisation. */
 export type AuditSeverity = 'low' | 'medium' | 'high' | 'critical'
 
@@ -550,6 +538,14 @@ export interface AuditActionDefinition {
   redactPaths?: readonly string[]
 }
 
+/**
+ * Audit actor — who initiated the action.
+ *
+ * `type` covers the most common actor families. `id` is required and should be
+ * a stable identifier (user id, service name, API key id, agent id). `model`,
+ * `tools`, `reason`, and `promptId` are filled when `type === 'agent'` and
+ * mirror the AI SDK fields already used by `evlog/ai`.
+ */
 export interface AuditActor {
   type: 'user' | 'system' | 'api' | 'agent'
   id: string
@@ -574,6 +570,20 @@ export interface AuditTarget {
   [key: string]: unknown
 }
 
+/** Single JSON Patch operation for audit change tracking (RFC 6902 subset). */
+export interface AuditPatchOp {
+  op: 'add' | 'remove' | 'replace'
+  path: string
+  value?: unknown
+}
+
+/** Before/after snapshots and optional patch produced by {@link auditDiff}. */
+export interface AuditChanges {
+  before?: unknown
+  after?: unknown
+  patch?: AuditPatchOp[]
+}
+
 /**
  * Reserved audit fields on the wide event.
  *
@@ -594,20 +604,6 @@ export interface AuditTarget {
  * - `context` — request/runtime context auto-populated by {@link auditEnricher}
  *   (`requestId`, `traceId`, `ip`, `userAgent`, `tenantId`).
  */
-/** Single JSON Patch operation for audit change tracking (RFC 6902 subset). */
-export interface AuditPatchOp {
-  op: 'add' | 'remove' | 'replace'
-  path: string
-  value?: unknown
-}
-
-/** Before/after snapshots and optional patch produced by {@link auditDiff}. */
-export interface AuditChanges {
-  before?: unknown
-  after?: unknown
-  patch?: AuditPatchOp[]
-}
-
 export interface AuditFields {
   /** Action name. Convention: `'<resource>.<verb>'`, e.g. `'invoice.refund'`. */
   action: string
@@ -664,9 +660,6 @@ export interface BaseWideEvent {
   audit?: AuditFields
 }
 
-/**
- * Wide event with arbitrary additional fields
- */
 export type WideEvent = BaseWideEvent & Record<string, unknown>
 
 /**
@@ -693,9 +686,6 @@ export interface InternalFields {
   _parentRequestId?: string
 }
 
-/**
- * Request-scoped log entry captured during a request lifecycle.
- */
 export interface RequestLogEntry {
   level: 'info' | 'warn' | 'fatal' | 'debug' | 'trace'
   message: string
@@ -779,6 +769,21 @@ export interface RequestLogger<T extends object = Record<string, unknown>> {
   setLevel: (level: LogLevel) => void
 
   /**
+   * Drop this unit's wide event unless it records an error before the logger
+   * finishes. Use it for jobs that are usually idle, so empty runs do not emit
+   * an event while failures still do.
+   *
+   * Takes precedence over `sampling.keep` and head sampling. A logger that calls
+   * `error()` or `fatal()` after `discard()`, or sets a manual `error` / `fatal`
+   * level, emits normally and bypasses head sampling, because a failure must not
+   * be dropped silently. An {@link audit} record also survives `discard()`, since
+   * it is retention evidence rather than background noise.
+   *
+   * No-ops with a console warning after the wide event has been emitted.
+   */
+  discard: () => void
+
+  /**
    * Log an error and capture its details.
    *
    * No-ops with a console warning after the wide event has been emitted.
@@ -838,9 +843,6 @@ export interface RequestLogger<T extends object = Record<string, unknown>> {
    */
   emit: (overrides?: FieldContext<T> & { _forceKeep?: boolean, _durationMs?: number }) => WideEvent | null
 
-  /**
-   * Get the current accumulated context
-   */
   getContext: () => FieldContext<T> & Record<string, unknown>
 
   /**
@@ -903,8 +905,6 @@ export interface AuditLoggerMethod {
 }
 
 /**
- * Log level type.
- *
  * Severity order: `trace` and `debug` < `info` < `warn` < `error` < `fatal`.
  */
 export type LogLevel = 'info' | 'error' | 'warn' | 'debug' | 'fatal' | 'trace'
@@ -1039,9 +1039,6 @@ export type AuditAction = {
   [K in keyof RegisteredAuditCatalogs]: ExtractCatalogActions<RegisteredAuditCatalogs[K]>
 }[keyof RegisteredAuditCatalogs]
 
-/**
- * Error options for creating structured errors
- */
 export interface ErrorOptions {
   /** What actually happened */
   message: string
@@ -1063,7 +1060,6 @@ export interface ErrorOptions {
   fix?: string
   /** Link to documentation or more information */
   link?: string
-  /** The original error that caused this */
   cause?: Error
   /**
    * Extra payload returned to the client, merged into the response body's
@@ -1091,13 +1087,16 @@ export type EvlogErrorData = Record<string, unknown> & {
   link?: string
 }
 
-/**
- * Options for creating a request logger
- */
 export interface RequestLoggerOptions {
   method?: string
   path?: string
   requestId?: string
+  /**
+   * Name of the unit of work, stored as `operation` on the wide event.
+   * Lets a task, queue worker or cron job name itself at creation time, the
+   * same field `log.fork()` sets on its child.
+   */
+  operation?: string
   /**
    * Registers async drain work with the host runtime so it can finish after the
    * HTTP response is returned. Required on **Cloudflare Workers** (and similar

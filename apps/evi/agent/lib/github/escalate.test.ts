@@ -2,9 +2,14 @@ import { initLogger, type WideEvent } from 'evlog'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ESCALATION_LABEL, escalateFailedTriage, escalateFailedTriageQuietly, isAutonomousTriageState } from './escalate'
 
-vi.mock('./credentials', () => ({
+vi.mock('./credentials', async importOriginal => ({
+  ...await importOriginal<typeof import('./credentials')>(),
   githubCredentialsFor: () => ({ installationToken: () => Promise.resolve('tok_test') }),
 }))
+
+vi.hoisted(() => {
+  vi.stubEnv('ESCALATION_GITHUB_LOGIN', 'Octo-Escalation')
+})
 
 const drain = vi.fn<(ctx: { event: WideEvent }) => void>()
 
@@ -54,7 +59,7 @@ describe('escalateFailedTriage', () => {
       'POST /repos/acme/widgets/issues/42/assignees',
     ])
     expect(calls[2]?.body).toEqual({ labels: [ESCALATION_LABEL] })
-    expect(calls[3]?.body).toEqual({ assignees: ['hugorcd'] })
+    expect(calls[3]?.body).toEqual({ assignees: ['octo-escalation'] })
   })
 
   it('skips label creation when the label exists', async () => {

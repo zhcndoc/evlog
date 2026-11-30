@@ -3,6 +3,7 @@ import type { ForkableLogger } from '../audit'
 import { registerDiskPrettyErrorSnippetReader } from '../shared/register-disk-snippet'
 import { defineFrameworkIntegration } from '../shared/integration'
 import type { BaseEvlogOptions } from '../shared/middleware'
+import { flushPendingDrains } from '../shared/shutdown'
 import { createLoggerStorage } from '../shared/storage'
 
 const { storage, useLogger } = createLoggerStorage(
@@ -51,12 +52,14 @@ const evlogPlugin: FastifyPluginCallback<EvlogFastifyOptions> = (fastify, option
   const emitted = new WeakSet<object>()
   const requestState = new WeakMap<object, RequestState>()
 
+  fastify.addHook('onClose', () => flushPendingDrains())
+
   fastify.addHook('onRequest', (request, _reply, next) => {
     const { logger, finish, skipped, runWith } = integration.start(request, options)
     if (skipped) {
       // A request evlog does not log gets the no-op logger, which has `fork`.
       request.evlog = logger as ForkableLogger
-      next()
+      void runWith(() => next())
       return
     }
     requestState.set(request, { finish })

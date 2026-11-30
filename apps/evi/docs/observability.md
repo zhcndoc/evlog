@@ -13,7 +13,7 @@ Evi 目前记录的内容、无法记录的内容，以及值得在上游弥补�
 
 成本报告按 gateway tag 分组，每个标签对应一个维度：`evi:env:*`、`evi:surface:*`（频道，或子 agent 的 `content` / `simplification`）以及 `evi:agent:*`（根 agent 为 `evi`，子 agent 使用各自的目录名）。报告无法按 session 分组或过滤：eve 会通过 `providerOptions.gateway.sessionId` 在每次调用中标注根 session ID，但 `/v1/report` 会忽略 `session_id` 参数，因此单次运行的成本只能从轮次事件中获取，否则就无法获取。
 
-工具执行会将结果写入同一事件，模式与 `tools/git.ts` 相同：每个领域使用独立命名空间，记录计数、原因代码和由 Evi 创建的标识符。不会记录原始错误字符串、工具负载或不可信 URL，因此符合 PostHog 仅元数据策略。命名空间包括：`git.{branch,pushed,sha,reason,exitCode}`、`git.checkout.{repository,done,sha,reason,exitCode}`、`git.install.{repository,done,reason,exitCode}`、`capture.{published,viewport,target,beforeHost,afterHost,reason}`、`blob.{uploaded,bytes,reason}`、`turbo.{remoteCache,reason}`、`vercel.{env,key,project,target,reason,status}`、`gateway.report.{mode,groupBy,matchedRows}`、`content.{scanned,candidates,eligible,targets,group,surface,reason}` 和 `image.{host,fetched,bytes,mediaType,reason}`。内容审查全部保留或推送被拒绝，都能仅凭轮次事件绘制出来。工具执行是契约上保证可使用 `useLogger()` 的唯一位置（见下方调用方缺口）；hooks 和子 agent 仍未埋点，而轮次外运行的两项工作会各自发出事件。
+工具执行会将结果写入同一事件，模式与 `tools/git.ts` 相同：每个领域使用独立命名空间，记录计数、原因代码和由 Evi 创建的标识符。不会记录原始错误字符串、工具负载或不可信 URL，因此符合 PostHog 仅元数据策略。命名空间包括：`git.{branch,pushed,sha,commits,reason}`、`capture.{published,viewport,target,beforeHost,afterHost,reason}`、`blob.{uploaded,bytes,reason}`、`turbo.{remoteCache,reason}`、`vercel.{env,key,project,target,reason,status}`、`gateway.report.{mode,groupBy,matchedRows}`、`content.{scanned,candidates,eligible,targets,group,surface,reason}` 和 `image.{host,fetched,bytes,mediaType,reason}`。内容审查全部保留或推送被拒绝，都能仅凭轮次事件绘制出来。工具执行是契约上保证可使用 `useLogger()` 的唯一位置（见下方调用方缺口）；hooks 和子 agent 仍未埋点，而轮次外运行的工作会各自发出事件。
 
 
 `environment` 来自 `agent/lib/environment.ts`，也就是构建 gateway spend 标签的同一个函数。
@@ -22,15 +22,15 @@ eval 和本地流量都报告为 `development`，而支出报告却将它们分�
 
 ## 错误记录
 
-Evi 生成的错误都来自 `agent/lib/errors.ts` 中的目录（`defineErrorCatalog('evi', …)`），因此 `reason` 字段始终是目录代码（如 `evi.GITHUB_NOT_INSTALLED`、`evi.GIT_COMMAND_FAILED`），不会是临时字符串。工具通过 `refusal(eviErrors.X(...))` 拒绝操作，返回 `{ success: false, code, error }`。模型读取 `error`，其中包含消息和目录项的 `fix`；轮次事件则在工具命名空间下记录 `code`。错误消息由 Evi 编写。第三方响应正文会放入 `internal`，而 `EvlogError` 会在 `toJSON` 中排除该字段，因此它不会进入工具结果。
+Evi 生成的错误都来自 `agent/lib/errors.ts` 中的目录（`defineErrorCatalog('evi', …)`），因此 `reason` 字段始终是目录代码（如 `evi.BLOB_TOKEN_MISSING`、`evi.GIT_COMMAND_FAILED`），不会是临时字符串。工具通过 `refusal(eviErrors.X(...))` 拒绝操作，返回 `{ success: false, code, error }`。模型读取 `error`，其中包含消息和目录项的 `fix`；轮次事件则在工具命名空间下记录 `code`。错误消息由 Evi 编写。第三方响应正文会放入 `internal`，而 `EvlogError` 会在 `toJSON` 中排除该字段，因此它不会进入工具结果。
 
 `log.error(error)` 的处理路径不同：它会序列化错误对象的 getter，包括 `internal`，因此轮次外处理器记录的是消息和代码，而不是错误对象。类型系统还无法阻止一类命名冲突：模板参数不能使用覆盖字段的名称，例如 `status`、`message` 或 `fix`，因为工厂会在模板替换前移除这些字段。
 
-当前错误目录无法进入 eve 的失败事件。`turn.failed` 携带结束轮次的 harness 错误代码（`MODEL_CALL_FAILED`、`EVENT_HANDLER_FAILED` 等）；抛出的工具错误会在传给模型以及写入 `ai.tools[].error` 前被简化为 `error.message`（eve harness 中的 `createRuntimeToolResultFromToolError`）。因此，抛出的目录错误只能以文本而不是代码的形式出现。工具只要需要自行报告失败，就返回 refusal 而不抛出错误。`lib/failure.ts` 中的 `_Error code:` 行打印的是 eve 的代码，而不是 Evi 的代码。下方列出了提交给 eve 的提案。
+当前错误目录无法进入 eve 的失败事件。失败的 `turn.settled` 携带结束轮次的 harness 错误代码（`MODEL_CALL_FAILED`、`EVENT_HANDLER_FAILED` 等）；抛出的工具错误会在传给模型以及写入 `ai.tools[].error` 前被简化为 `error.message`（eve harness 中的 `createRuntimeToolResultFromToolError`）。因此，抛出的目录错误只能以文本而不是代码的形式出现。工具只要需要自行报告失败，就返回 refusal 而不抛出错误。`lib/failure.ts` 中的 `_Error code:` 行打印的是 eve 的代码，而不是 Evi 的代码。下方列出了提交给 eve 的提案。
 
 ## 轮次外事件
 
-有两项工作没有可附加事件的轮次：失败的自主分流会静默升级（`lib/github/escalate.ts`），计划任务会将任务交接到 Slack（`lib/schedule.ts`）。两者都会通过 `jobLogger()` 发出一个宽事件。该 logger 位于 `agent/lib/job.ts`，是带有 `job` 字段（`github.escalate`、`schedule.send`）的 evlog 全局 logger。`agent/hooks/evlog.ts` 为它配置独立 drain，目标与轮次事件使用相同的 fs 和 PostHog，但事件名为 `evi_job`，因此轮次图表不会把计划任务交接计入轮次。轮次事件会通过 `_deferDrain` 绕过全局 drain，避免重复投递。
+有三项工作没有可附加事件的轮次。失败的自主分流会静默升级（`lib/github/escalate.ts`），计划任务会将任务交接到 Slack（`lib/schedule.ts`），Slack 无法确认用户成员资格时会丢弃消息（`channels/slack.ts`）。每项工作都通过 `jobLogger()` 发出一个宽事件。该 logger 位于 `agent/lib/job.ts`，是带有 `job` 字段（`github.escalate`、`schedule.send`、`slack.member-check`）的 evlog 全局 logger。`agent/hooks/evlog.ts` 为它配置独立 drain，目标与轮次事件使用相同的 fs 和 PostHog，但事件名为 `evi_job`，因此轮次图表不会把计划任务交接计入轮次。轮次事件会通过 `_deferDrain` 绕过全局 drain，避免重复投递。
 
 
 
@@ -59,7 +59,7 @@ eve 会将追踪保留在本地。
 ## 尚未验证
 
 已设置 `sessionEvent: true`，但从未观察到其触发。它会在
-`session.completed` / `session.failed` 时发出，而评估运行器按设计会保持会话打开，因此完整测试套件中的 17 个轮次事件产生了零个汇总。它已完成配置，但尚未确认。请使用一个确实结束的 GitHub 讨论串对其进行检查。
+`session.ended` 时发出，而评估运行器按设计会保持会话打开，因此完整测试套件中的 17 个轮次事件产生了零个汇总。它已完成配置，但尚未确认。请使用一个确实结束的 GitHub 讨论串对其进行检查。
 
 ## 差距：没有任何信息标识调用者
 
@@ -91,12 +91,12 @@ AsyncLocalStorage 已绑定。Hook 位于其外部，而 evlog hook 会在 `turn
 eve 的 `extractGatewayCostUsd` 会读取 `providerMetadata.gateway.cost`，也就是网关实际收取的费用。BYOK 流量中的该值只有网关费用，因此一次生产轮次虽然输入了 120 万 token，却没有记录 `ai.costUsd`；而报告显示当天的 `market_cost` 为 3.88 美元，`total_cost` 为 0.06 美元。备用方案 evlog 的 `cost` 定价表会按未缓存费率计算每个输入 token，且没有分级价格，因此在缓存占比较高的 agent 上会高估一个数量级。若 eve 能公开每步的市场成本，或 evlog 能按 `cacheReadTokens` 和分级价格计费，轮次事件就能再次作为成本来源。
 
 
-### eve：在工具结果和 `turn.failed` 中保留抛出错误的 `code`
+### eve 在工具结果和失败轮次中保留抛出错误的 `code`
 
 工具抛出的错误如果带有 `code`（例如 evlog 的 `EvlogError`，或任何带有该字段的 `Error` 子类），
 会在 harness 边界丢失该字段：`createRuntimeToolResultFromToolError` 只保留 `message`，而
-`turn.failed` 携带的是 harness 自己的代码。如果运行时工具结果能保留 `code`，失败事件能保留
-`details.code`，`evlog/eve` 就可以将其写入 `ai.tools[]`，频道中的失败评论也能打印应用自己的代码，
+失败的 `turn.settled` 携带 harness 自己的代码。如果运行时工具结果能保留 `code`，失败事件能保留
+`error.code`，`evlog/eve` 就可以将其写入 `ai.tools[]`，频道中的失败评论也能打印应用自己的代码，
 而不是 `EVENT_HANDLER_FAILED`。在此之前，Evi 的错误目录只能通过 refusal 结果和 `reason` 字段查看。
 
 ### github-tools：按 session 限定工具范围

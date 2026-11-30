@@ -1,8 +1,10 @@
 import { registerDiskPrettyErrorSnippetReader } from '../shared/register-disk-snippet'
+import { deliverPendingDrains } from '../shared/shutdown'
 import type { DrainContext, EnvironmentContext, LogLevel, Log, RedactConfig, SamplingConfig } from '../types'
 import type {
   NextInstrumentationErrorContext,
   NextInstrumentationRequest,
+  NodeInstrumentationModule,
 } from './instrumentation-gate'
 
 type LoggerModule = typeof import('../logger')
@@ -44,13 +46,11 @@ export interface InstrumentationOptions {
   enabled?: boolean
   /** Service name for all logged events. */
   service?: string
-  /** Environment context overrides. */
   env?: Partial<EnvironmentContext>
-  /** Enable pretty printing. @default true in development */
+  /** @default true in development */
   pretty?: boolean
   /** Suppress built-in console output. @default false */
   silent?: boolean
-  /** Sampling configuration for filtering logs. */
   sampling?: SamplingConfig
   /** Minimum severity for the global `log` API. @default 'debug' */
   minLevel?: LogLevel
@@ -62,15 +62,6 @@ export interface InstrumentationOptions {
   redact?: boolean | RedactConfig
   /** Capture stdout/stderr as structured log events (Node.js only). */
   captureOutput?: boolean | CaptureOutputOptions
-}
-
-interface InstrumentationResult {
-  register: () => void | Promise<void>
-  onRequestError: (
-    error: { digest?: string } & Error,
-    request: NextInstrumentationRequest,
-    context: NextInstrumentationErrorContext,
-  ) => void | Promise<void>
 }
 
 let patching = false
@@ -117,9 +108,8 @@ function createLifecycleSafeDrain(
       const run = async (): Promise<void> => {
         try {
           await drain(ctx)
-          // Buffered drains finish enqueueing before their batches are delivered.
-          const { settled } = drain as { settled?: () => Promise<void> }
-          if (typeof settled === 'function') await settled()
+          // A pipeline drain only buffers: deliver its events before after() lets the invocation end.
+          await deliverPendingDrains()
           resolve()
         } catch (error) {
           reject(error)
@@ -138,7 +128,7 @@ function createLifecycleSafeDrain(
 
 function resolveCaptureOutputOptions(
   captureOutput: InstrumentationOptions['captureOutput'],
-): CaptureOutputOptions | undefined {
+): Required<CaptureOutputOptions> | undefined {
   if (!captureOutput) return undefined
   if (captureOutput === true) {
     return { stdout: true, stderr: true, ignore: DEFAULT_CAPTURE_OUTPUT_IGNORE }
@@ -161,12 +151,12 @@ function shouldIgnoreCapturedOutput(message: string, ignore: Array<string | RegE
   })
 }
 
-function applyCaptureOutput(config: CaptureOutputOptions, logApi: Log, silent: boolean): void {
+function applyCaptureOutput(config: Required<CaptureOutputOptions>, logApi: Log, silent: boolean): void {
   activeCaptureOutput = {
     log: logApi,
-    ignore: config.ignore ?? DEFAULT_CAPTURE_OUTPUT_IGNORE,
-    stdout: config.stdout !== false,
-    stderr: config.stderr !== false,
+    ignore: config.ignore,
+    stdout: config.stdout,
+    stderr: config.stderr,
     silent,
   }
 
@@ -233,7 +223,7 @@ function applyCaptureOutput(config: CaptureOutputOptions, logApi: Log, silent: b
  * Load via dynamic `import()` from root `instrumentation.ts` (Node.js runtime only).
  * Load via dynamic `import()` from root `instrumentation.ts` with {@link defineNodeInstrumentation}.
  */
-export function createInstrumentation(options: InstrumentationOptions = {}): InstrumentationResult {
+export function createInstrumentation(options: InstrumentationOptions = {}): NodeInstrumentationModule {
   let registered = false
   let registerPromise: Promise<void> | undefined
   const captureOutputOptions = resolveCaptureOutputOptions(options.captureOutput)
@@ -276,8 +266,8 @@ export function createInstrumentation(options: InstrumentationOptions = {}): Ins
 
   function onRequestError(
     error: { digest?: string } & Error,
-    request: { path: string; method: string; headers: Record<string, string> },
-    context: { routerKind: string; routePath: string; routeType: string; renderSource: string },
+    request: NextInstrumentationRequest,
+    context: NextInstrumentationErrorContext,
   ): void | Promise<void> {
     return loadLogger().then(({ log }) => {
       log.error({

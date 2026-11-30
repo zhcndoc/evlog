@@ -6,8 +6,8 @@ import { attachForkToLogger } from './fork'
 import { extractSafeHeaders, extractSafeNodeHeaders } from './headers'
 import type { BaseEvlogOptions, MiddlewareLoggerOptions, MiddlewareLoggerResult } from './middleware'
 import { createMiddlewareLogger } from './middleware'
+import { getVercelWaitUntil } from './shutdown'
 
-/** Request shape extracted from a framework context. */
 export interface ExtractedRequest {
   method: string
   path: string
@@ -28,7 +28,8 @@ interface FrameworkIntegrationBase<TCtx> {
   /**
    * Extract platform `waitUntil` from the framework context (Cloudflare Workers
    * `ExecutionContext`, Vercel Edge, …). Applied on each `start()` call;
-   * per-request `options.waitUntil` takes precedence.
+   * per-request `options.waitUntil` takes precedence. Without either, the
+   * Vercel Functions request context supplies it when there is one.
    */
   extractWaitUntil?: (ctx: TCtx) => ((promise: Promise<unknown>) => void) | undefined
 }
@@ -59,7 +60,6 @@ interface StoragelessFrameworkIntegrationSpec<TCtx> extends FrameworkIntegration
  */
 export type FrameworkIntegrationSpec<TCtx> = StorageFrameworkIntegrationSpec<TCtx> | StoragelessFrameworkIntegrationSpec<TCtx>
 
-/** Result returned by {@link FrameworkIntegrationHelpers.start}. */
 export interface FrameworkRequestHandle extends MiddlewareLoggerResult {
   middlewareOptions: MiddlewareLoggerOptions
   /**
@@ -69,7 +69,6 @@ export interface FrameworkRequestHandle extends MiddlewareLoggerResult {
   runWith: <T>(fn: () => T | Promise<T>) => Promise<T>
 }
 
-/** Helpers returned by {@link defineFrameworkIntegration}. */
 export interface FrameworkIntegrationHelpers<TCtx> {
   start: (ctx: TCtx, options?: BaseEvlogOptions) => FrameworkRequestHandle
 }
@@ -124,7 +123,7 @@ export function defineFrameworkIntegration<TCtx>(
     start(ctx, options = {}) {
       const extracted = spec.extractRequest(ctx)
       const headers = normalizeHeaders(extracted.headers)
-      const waitUntil = options.waitUntil ?? spec.extractWaitUntil?.(ctx)
+      const waitUntil = options.waitUntil ?? spec.extractWaitUntil?.(ctx) ?? getVercelWaitUntil()
       const middlewareOptions: MiddlewareLoggerOptions = {
         method: extracted.method,
         path: extracted.path,
@@ -144,8 +143,9 @@ export function defineFrameworkIntegration<TCtx>(
       }
 
       const { storage } = spec
+      // A filtered route runs in the storage too, so `useLogger()` reaches its `audit()`.
       const runWith = async <T>(fn: () => T | Promise<T>): Promise<T> => {
-        if (!storage || result.skipped) return await fn()
+        if (!storage) return await fn()
         return await storage.run(result.logger, fn)
       }
 

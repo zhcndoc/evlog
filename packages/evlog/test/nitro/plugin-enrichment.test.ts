@@ -1,10 +1,11 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi, onTestFinished } from 'vitest'
 import type { NitroApp } from 'nitropack/types'
 import { getHeaders } from 'h3'
 import type { DrainContext, EnrichContext, ServerEvent, WideEvent } from '../../src/types'
 import { defined } from '../helpers/defined'
 import { callEnrichAndDrain } from '../../src/nitro/enrich-drain'
 import { initLogger } from '../../src/logger'
+import { createDrainPipeline } from '../../src/pipeline'
 
 vi.mock('h3', () => ({
   getHeaders: vi.fn(),
@@ -320,5 +321,114 @@ describe('nitro plugin - enrichment pipeline (T7)', () => {
 
     resolveDrain()
     await slowDrain
+  })
+
+  it('keeps waitUntil open until a pipeline registered on evlog:drain delivers the request\'s event', async () => {
+    vi.stubEnv('VERCEL', '1')
+
+    onTestFinished(() => vi.unstubAllEnvs())
+    let accept!: () => void
+    const send = vi.fn((_batch: DrainContext[]) => new Promise<void>((resolve) => {
+      accept = resolve
+    }))
+    const pipeline = createDrainPipeline<DrainContext>({ batch: { size: 10, intervalMs: 60_000 } })(send)
+    const waitUntil = vi.fn()
+    vi.mocked(getHeaders).mockReturnValue({})
+
+    const mockHooks = {
+      callHook: vi.fn().mockImplementation((hookName: string, ctx: DrainContext) => {
+        if (hookName === 'evlog:drain') pipeline(ctx)
+        return Promise.resolve()
+      }),
+    }
+    const mockEvent: ServerEvent = {
+      method: 'GET',
+      path: '/api/orders',
+      context: { requestId: 'req-pipeline', waitUntil },
+    }
+
+    await callEnrichAndDrain(asNitroApp(mockHooks), { timestamp: new Date().toISOString(), level: 'info', service: 'test', environment: 'test' }, mockEvent)
+
+    let delivered = false
+    void (defined(waitUntil.mock.calls[0], 'waitUntil registration')[0] as Promise<unknown>).then(() => {
+      delivered = true
+    })
+    await vi.waitFor(() => expect(send).toHaveBeenCalledOnce())
+    expect(delivered).toBe(false)
+
+    accept()
+    await vi.waitFor(() => expect(delivered).toBe(true))
+    expect(pipeline.pending).toBe(0)
+  })
+
+  it.each([
+    ['a request event', undefined],
+    ['an error event', { deferDrain: true }],
+  ])('registers the drain of %s with the Vercel runtime waitUntil when the event has none', async (_name, options) => {
+    vi.stubEnv('VERCEL', '1')
+    const contextKey = Symbol.for('@vercel/request-context')
+    const waitUntil = vi.fn()
+    ;(globalThis as Record<symbol, unknown>)[contextKey] = { get: () => ({ waitUntil }) }
+    onTestFinished(() => {
+      vi.unstubAllEnvs()
+      delete (globalThis as Record<symbol, unknown>)[contextKey]
+    })
+    let resolveDrain!: () => void
+    const slowDrain = new Promise<void>((resolve) => {
+      resolveDrain = resolve
+    })
+    vi.mocked(getHeaders).mockReturnValue({})
+    const mockHooks = {
+      callHook: vi.fn().mockImplementation((hookName: string) => hookName === 'evlog:drain' ? slowDrain : Promise.resolve()),
+    }
+    const mockEvent: ServerEvent = { method: 'POST', path: '/api/teams', context: { requestId: 'req-vercel' } }
+
+    let returned = false
+    const call = callEnrichAndDrain(asNitroApp(mockHooks), { timestamp: new Date().toISOString(), level: 'info', service: 'test', environment: 'test' }, mockEvent, options).then(() => {
+      returned = true
+    })
+    await vi.waitFor(() => expect(returned).toBe(true))
+
+    expect(waitUntil).toHaveBeenCalledOnce()
+    let settled = false
+    void (defined(waitUntil.mock.calls[0], 'waitUntil registration')[0] as Promise<unknown>).then(() => {
+      settled = true
+    })
+    await Promise.resolve()
+    expect(settled).toBe(false)
+    resolveDrain()
+    await vi.waitFor(() => expect(settled).toBe(true))
+    await call
+  })
+
+  it('deferDrain registers the request-end flush with waitUntil on Vercel', async () => {
+    vi.stubEnv('VERCEL', '1')
+    onTestFinished(() => vi.unstubAllEnvs())
+    let accept!: () => void
+    const send = vi.fn((_batch: DrainContext[]) => new Promise<void>((resolve) => {
+      accept = resolve
+    }))
+    const pipeline = createDrainPipeline<DrainContext>({ batch: { size: 10, intervalMs: 60_000 } })(send)
+    const waitUntil = vi.fn()
+    vi.mocked(getHeaders).mockReturnValue({})
+    const mockHooks = {
+      callHook: vi.fn().mockImplementation((hookName: string, ctx: DrainContext) => {
+        if (hookName === 'evlog:drain') pipeline(ctx)
+        return Promise.resolve()
+      }),
+    }
+    const mockEvent: ServerEvent = { method: 'GET', path: '/api/fail', context: { requestId: 'req-deferred', waitUntil } }
+
+    await callEnrichAndDrain(asNitroApp(mockHooks), { timestamp: new Date().toISOString(), level: 'error', service: 'test', environment: 'test' }, mockEvent, { deferDrain: true })
+
+    expect(waitUntil).toHaveBeenCalledOnce()
+    let delivered = false
+    void (defined(waitUntil.mock.calls[0], 'waitUntil registration')[0] as Promise<unknown>).then(() => {
+      delivered = true
+    })
+    await vi.waitFor(() => expect(send).toHaveBeenCalledOnce())
+    expect(delivered).toBe(false)
+    accept()
+    await vi.waitFor(() => expect(delivered).toBe(true))
   })
 })

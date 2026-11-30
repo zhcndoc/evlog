@@ -8,6 +8,7 @@ import { buildErrorEntries, compactStackForStorage, PRETTY_ERROR_TREE_SPACER } f
 import { resolveDevTerminal } from './shared/dev-terminal'
 import { globalConfig } from './shared/globalRegistry'
 import { publishWideEvent } from './shared/wideEventChannel'
+import { deliverPendingDrains } from './shared/shutdown'
 import { createErrorSerializer } from './shared/serialize-error'
 import { colors, cssColors, detectEnvironment, elapsedMs, escapeControlChars, escapeFormatString, formatDuration, formatMessage, getConsoleMethod, getCssLevelColor, getLevelColor, hasMessageSpecifiers, isBrowser, isDev, isLevelEnabled, isoNow, matchesPattern } from './utils'
 
@@ -106,23 +107,20 @@ function mergeFields(target: Record<string, unknown>, fields: Record<string, unk
   mergeInto(target, serializeErrorsIn(fields) as Record<string, unknown>)
 }
 
-const pendingDrainState = new WeakMap<WideEvent, { drainStarted: boolean }>()
-
 function isAiOnlyFieldUpdate(data: Record<string, unknown>): boolean {
   const keys = Object.keys(data)
   return keys.length === 1 && keys[0] === 'ai'
 }
 
 /**
- * Mark a wide event as past the post-emit AI merge window so late `log.set({ ai })`
- * calls warn again. Called by framework enrich/drain pipelines before drain runs.
+ * The post-emit AI merge window of a logger created with `_deferDrain`: a late
+ * `log.set({ ai })` merges into the emitted event until the integration
+ * that drains it sets `started`.
  *
  * @internal Used by middleware and framework integrations.
  */
-export function markWideEventDrainStarted(event: WideEvent | null): void {
-  if (!event) return
-  const state = pendingDrainState.get(event)
-  if (state) state.drainStarted = true
+export interface DrainWindow {
+  started: boolean
 }
 
 /**
@@ -193,9 +191,6 @@ export function getGlobalPluginRunner(): PluginRunner {
   return state.pluginRunner
 }
 
-/**
- * Check if logging is globally enabled.
- */
 export function isEnabled(): boolean {
   return state.enabled
 }
@@ -248,14 +243,12 @@ export function shouldSample(level: LogLevel): boolean {
     return level !== 'trace' // No sampling configured, log everything except trace
   }
 
-  // Error defaults to 100% and trace to 0% unless explicitly set
   const percentage = level === 'error' && rates.error === undefined
     ? 100
     : level === 'trace' && rates.trace === undefined
       ? 0
       : rates[level] ?? 100
 
-  // 0% = never log, 100% = always log
   if (percentage <= 0) return false
   if (percentage >= 100) return true
 
@@ -266,7 +259,7 @@ export function shouldSample(level: LogLevel): boolean {
  * Evaluate tail sampling conditions to determine if a log should be force-kept.
  * Returns true if ANY condition matches (OR logic).
  */
-export function shouldKeep(ctx: TailSamplingContext): boolean {
+export function shouldKeep(ctx: Partial<TailSamplingContext>): boolean {
   const { keep } = state.sampling
   if (!keep?.length) return false
 
@@ -370,7 +363,7 @@ function emitWideEvent(
       drainPromises.push(state.pluginRunner.runDrain({ event: formatted }))
     }
     if (drainPromises.length > 0 && waitUntil) {
-      waitUntil(Promise.all(drainPromises))
+      waitUntil(Promise.all(drainPromises).then(deliverPendingDrains))
     }
   }
 
@@ -551,7 +544,6 @@ function asCapturedLines(value: unknown): string[] | undefined {
 function buildAIEntries(ai: Record<string, unknown>): TreeEntry[] {
   const entries: TreeEntry[] = []
 
-  // Header
   const headerParts: string[] = []
   if (ai.model) {
     let m = String(ai.model)
@@ -566,7 +558,6 @@ function buildAIEntries(ai: Record<string, unknown>): TreeEntry[] {
   if (steps !== undefined && steps > 1) headerParts.push(`${steps} steps`)
   entries.push({ key: 'ai', value: headerParts.join(' · ') })
 
-  // Tokens
   const inputTokens = asNumber(ai.inputTokens)
   const outputTokens = asNumber(ai.outputTokens)
   const totalTokens = asNumber(ai.totalTokens)
@@ -581,7 +572,6 @@ function buildAIEntries(ai: Record<string, unknown>): TreeEntry[] {
     entries.push({ key: 'ai.tokens', value: tokLine })
   }
 
-  // Streaming
   const msFirst = asNumber(ai.msToFirstChunk)
   const msFinish = asNumber(ai.msToFinish)
   const tps = asNumber(ai.tokensPerSecond)
@@ -594,13 +584,11 @@ function buildAIEntries(ai: Record<string, unknown>): TreeEntry[] {
     entries.push({ key: 'ai.streaming', value: streamLine })
   }
 
-  // Cost
   const estimatedCost = asNumber(ai.estimatedCost)
   if (estimatedCost !== undefined) {
     entries.push({ key: 'ai.cost', value: formatCost(estimatedCost) })
   }
 
-  // Total duration
   const totalDurationMs = asNumber(ai.totalDurationMs)
   if (totalDurationMs !== undefined) {
     entries.push({ key: 'ai.totalDuration', value: formatDuration(totalDurationMs) })
@@ -640,7 +628,6 @@ function buildAIEntries(ai: Record<string, unknown>): TreeEntry[] {
     }
   }
 
-  // Steps
   const stepsUsage = Array.isArray(ai.stepsUsage)
     ? ai.stepsUsage.filter(isPlainObject)
     : undefined
@@ -666,7 +653,6 @@ function buildAIEntries(ai: Record<string, unknown>): TreeEntry[] {
   const outputLines = asCapturedLines(ai.output)
   if (outputLines) entries.push({ key: 'ai.output', value: '', children: outputLines })
 
-  // Embedding
   const embedding = isPlainObject(ai.embedding) ? ai.embedding : undefined
   if (embedding) {
     const parts: string[] = []
@@ -900,6 +886,7 @@ const noopAudit = Object.assign(() => {}, { deny: () => {} }) as AuditMethod
 export const noopLogger: ForkableLogger = {
   set() {},
   setLevel() {},
+  discard() {},
   error() {},
   fatal() {},
   info() {},
@@ -929,6 +916,8 @@ interface CreateLoggerInternalOptions {
    * Used by framework middleware that runs its own enrich+drain pipeline.
    */
   _deferDrain?: boolean
+  /** Shared with the integration that drains the event; only read when `_deferDrain` is set. */
+  _drainWindow?: DrainWindow
   /**
    * @see {@link RequestLoggerOptions.waitUntil}
    */
@@ -954,6 +943,7 @@ export function createLogger<T extends object = Record<string, unknown>>(initial
   if (!state.enabled) return noopLogger as unknown as AuditableLogger<T>
 
   const deferDrain = internalOptions?._deferDrain ?? false
+  const drainWindow = deferDrain ? internalOptions?._drainWindow ?? { started: false } : undefined
   const waitUntil = internalOptions?.waitUntil
   const startTime = Date.now()
   const context: Record<string, unknown> = { ...(serializeErrorsIn(initialContext) as Record<string, unknown>) }
@@ -961,6 +951,7 @@ export function createLogger<T extends object = Record<string, unknown>>(initial
   let hasFatal = false
   let hasWarn = false
   let manualLevel: LogLevel | undefined
+  let discarded = false
   let emitted = false
   let pendingWideEvent: WideEvent | null = null
 
@@ -998,11 +989,10 @@ export function createLogger<T extends object = Record<string, unknown>>(initial
     set(data: FieldContext<T>): void {
       if (emitted) {
         const record = data as Record<string, unknown>
-        const pendingState = pendingWideEvent ? pendingDrainState.get(pendingWideEvent) : undefined
         if (
           pendingWideEvent
-          && pendingState
-          && !pendingState.drainStarted
+          && drainWindow
+          && !drainWindow.started
           && isAiOnlyFieldUpdate(record)
         ) {
           mergeInto(pendingWideEvent as Record<string, unknown>, record)
@@ -1021,6 +1011,14 @@ export function createLogger<T extends object = Record<string, unknown>>(initial
         return
       }
       manualLevel = level
+    },
+
+    discard(): void {
+      if (emitted) {
+        warnPostEmit('log.discard()', 'Ignoring discard.')
+        return
+      }
+      discarded = true
     },
 
     error(error: Error | string, errorContext?: FieldContext<T>): void {
@@ -1133,9 +1131,25 @@ export function createLogger<T extends object = Record<string, unknown>>(initial
       const durationMs = overrides?._durationMs ?? elapsedMs(startTime)
       const level: LogLevel = manualLevel ?? (hasFatal ? 'fatal' : hasError ? 'error' : hasWarn ? 'warn' : 'info')
 
-      let forceKeep = false
+      // Audit records are compliance evidence and stay force-kept, so read the
+      // flag before discard decides whether the event is dropped.
       const auditForceKeep = consumeAuditForceKeep(context)
-      if (overrides?._forceKeep) {
+      if (discarded && !auditForceKeep && !hasError && !hasFatal && manualLevel !== 'error' && manualLevel !== 'fatal') {
+        emitted = true
+        pendingWideEvent = null
+        return null
+      }
+
+      // error and fatal are checked by level, not through the floor, so an untyped floor ('WARN', 'fatal') cannot drop them.
+      const floor = state.sampling.minLevel
+      if (!auditForceKeep && level !== 'error' && level !== 'fatal' && floor && !isLevelEnabled(level, floor)) {
+        emitted = true
+        pendingWideEvent = null
+        return null
+      }
+
+      let forceKeep = false
+      if (discarded || overrides?._forceKeep) {
         forceKeep = true
       } else if (auditForceKeep) {
         forceKeep = true
@@ -1168,10 +1182,6 @@ export function createLogger<T extends object = Record<string, unknown>>(initial
       const wide = emitWideEvent(level, context, { deferDrain, ownsEvent: true, waitUntil })
       emitted = true
       pendingWideEvent = wide
-      if (wide) {
-        // Only enable the AI merge window when middleware defers drain until finish.
-        pendingDrainState.set(wide, { drainStarted: !deferDrain })
-      }
       return wide
     },
 
@@ -1209,20 +1219,18 @@ export function createLogger<T extends object = Record<string, unknown>>(initial
  * ```
  */
 export function createRequestLogger<T extends object = Record<string, unknown>>(options: RequestLoggerOptions = {}, internalOptions?: CreateLoggerInternalOptions): AuditableLogger<T> {
-  const { method, path, requestId, waitUntil: optionsWaitUntil } = options
+  const { method, path, requestId, operation, waitUntil: optionsWaitUntil } = options
   const initial: Record<string, unknown> = {}
   if (method !== undefined) initial.method = method
   if (path !== undefined) initial.path = path
   if (requestId !== undefined) initial.requestId = requestId
+  if (operation !== undefined) initial.operation = operation
   return createLogger<T>(initial, {
     ...internalOptions,
     waitUntil: internalOptions?.waitUntil ?? optionsWaitUntil,
   })
 }
 
-/**
- * Get the current environment context.
- */
 export function getEnvironment(): EnvironmentContext {
   return { ...state.env }
 }

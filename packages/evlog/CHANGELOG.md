@@ -1,5 +1,157 @@
 # evlog
 
+## 2.37.1
+
+### Patch Changes
+
+- [#1220](https://github.com/evloghq/evlog/pull/1220) [`bd84d8f`](https://github.com/evloghq/evlog/commit/bd84d8f652034d3991716594696907c6eadbe9eb) Thanks [@HugoRCD](https://github.com/HugoRCD)! - `log.set()`, `createLogger()` and `log.emit()` no longer copy-walk their fields when they hold no `Error`. A cheaper check that copies nothing runs first and the full walk only starts when it finds an `Error` or nesting deeper than 16 levels. The output is unchanged.
+
+- [#1223](https://github.com/evloghq/evlog/pull/1223) [`351f4a7`](https://github.com/evloghq/evlog/commit/351f4a704f1d3f88031b0980b3d65b1e27d96601) Thanks [@HugoRCD](https://github.com/HugoRCD)! - Request loggers created by the framework integrations no longer register each emitted event in a global `WeakMap` to track the late `log.set({ ai })` window, and `finish` only copies the context for tail sampling when a `keep` hook or plugin is set. Behavior is unchanged; building a request's wide event costs about a third less CPU.
+
+- [#1217](https://github.com/evloghq/evlog/pull/1217) [`4e7f73b`](https://github.com/evloghq/evlog/commit/4e7f73b72d4834d616bb0f5f1a27c021b29fed11) Thanks [@HugoRCD](https://github.com/HugoRCD)! - `createDrainPipeline` costs less CPU and shorter garbage-collection pauses while its backend falls behind.
+
+  - A push into a full buffer drops the oldest event in constant time. It used to copy the whole buffer: about 5 µs per event at the default `maxBufferSize` of 1,000 and 94 µs at 20,000, against 0.2 µs and 0.4 µs now.
+  - The pipeline no longer keeps a lookup table of every held event. With the buffer full, each minor garbage collection took about twice as long as in 2.36.0; it is back to the 2.36.0 duration.
+
+  Which events are delivered or dropped is unchanged.
+
+## 2.37.0
+
+### Minor Changes
+
+- [#1186](https://github.com/evloghq/evlog/pull/1186) [`da8c8c7`](https://github.com/evloghq/evlog/commit/da8c8c78c1bd42bbbe5d86ca4bf3104516b8b579) Thanks [@HugoRCD](https://github.com/HugoRCD)! - More integrations deliver a `createDrainPipeline` drain when the request ends on serverless platforms, and a pipeline warns when a frozen instance left events behind.
+
+  - On Vercel, Express, Fastify, Elysia, NestJS, React Router, oRPC and SvelteKit read the request's `waitUntil` from the Vercel Functions runtime, the one `waitUntil()` from `@vercel/functions` calls, without the package installed. A pipeline drain then sends at request end instead of waiting for `batch.intervalMs`.
+  - SvelteKit reads `waitUntil` from `event.platform.context` on the Cloudflare and Netlify adapters.
+  - When request-end flushes run but a request finds events older than `batch.intervalMs`, the pipeline warns once with `stale-buffer`: a route without `waitUntil` buffered them and the runtime froze before their batch was sent.
+
+- [#1186](https://github.com/evloghq/evlog/pull/1186) [`da8c8c7`](https://github.com/evloghq/evlog/commit/da8c8c78c1bd42bbbe5d86ca4bf3104516b8b579) Thanks [@HugoRCD](https://github.com/HugoRCD)! - A request-end flush on a serverless platform is bounded, and AWS Lambda delivers before it freezes.
+
+  - `createDrainPipeline({ requestBudget })` caps the drain calls, retries included, that one request-end flush makes on Cloudflare Workers, Vercel, Netlify and AWS Lambda. The default is 10. Events still unsent go to `onDropped` with the new reason `deferred`.
+  - A request-end flush skips any retry that would start after the runtime stops the request: the invocation deadline on Vercel, 25 s after the request ends on Workers. Those events go to `onDropped` with the new reason `deadline`. `drain.stats().dropped` counts both reasons.
+  - On AWS Lambda, a request with no `waitUntil` delivers what the pipeline holds before the integration returns the response. A function frozen after each of 20 invocations and killed after the last delivered 0 of 20 events; it now delivers 20 of 20.
+
+- [#1165](https://github.com/evloghq/evlog/pull/1165) [`d95d09c`](https://github.com/evloghq/evlog/commit/d95d09ce87fe50736f3921b2a4e281029f8f27ee) Thanks [@HugoRCD](https://github.com/HugoRCD)! - `createDrainPipeline` delivers buffered events when the process stops, without a shutdown hook of your own.
+
+  - On Node and Bun, every pipeline that holds events is flushed on `SIGTERM` and `SIGINT`, for up to 400 ms. Then the signal's default exit runs, so the process stops exactly as it would without evlog. When your app has its own listener for that signal, evlog flushes and leaves the exit to it. Buffered events used to be lost on a signal unless you flushed them yourself.
+  - On `beforeExit`, when the event loop runs out of work, pending pipelines flush to completion. A script that ends without calling `drain.flush()` no longer loses its last batch.
+  - The Nitro `close` hook flushes every pending pipeline, not only the `evlog.config.ts` drain. The Fastify plugin flushes on `onClose` and `EvlogModule` on `onApplicationShutdown`.
+  - A `flush()` call that starts while another is still sending now resolves once that delivery is done. It used to resolve at once, because the first call had already taken the events out of the buffer, so `await drain.flush()` before exiting could still lose them.
+  - A pipeline with nothing buffered is not tracked, and evlog adds no listener before the first pipeline receives an event.
+
+  `process.exit()` still ends the process without a flush, so keep `await drain.flush()` before it. A `process.on('SIGTERM', () => drain.flush())` listener is no longer needed; it also cancels Node's default exit, so remove it unless your app exits from it.
+
+- [#1176](https://github.com/evloghq/evlog/pull/1176) [`05bd412`](https://github.com/evloghq/evlog/commit/05bd41265116b6fab8fa8122ff0acb3f6c17b971) Thanks [@2648782102](https://github.com/2648782102)! - Jobs and other units of work can drop their own success events, and keep failures. `log.discard()` works on every request logger, and `emit: 'onError'` is added to the Effect `withLogger`.
+
+  - `log.discard()` makes the logger skip the event when the unit succeeds or is interrupted. A later `error()` or `fatal()`, an explicit `setLevel('error')` / `setLevel('fatal')`, or an `audit()` record still emits and bypasses head sampling, so `sampling.rates.error: 0` cannot hide a failure and an audit record is never dropped. `discard()` wins over `sampling.keep` and head sampling only for a run with none of those.
+  - `withLogger(action, { emit: 'onError' })` emits on failure. A failure bypasses head sampling, so `sampling.rates.error: 0` cannot drop it. A successful or interrupted run is discarded as with `log.discard()`, so it emits nothing unless it recorded an `error()`, a `fatal()` or an `audit()`.
+
+- [#1150](https://github.com/evloghq/evlog/pull/1150) [`85369bb`](https://github.com/evloghq/evlog/commit/85369bb6602f3bf35d69fddb383a3cd1553ea55b) Thanks [@HugoRCD](https://github.com/HugoRCD)! - Every deprecation warning now links to its section of [What's coming in v3](https://www.evlog.dev/reference/migrate-v3), and more of what evlog 3 removes or changes now warns in development:
+
+  - `defineEvlogHook()` and `defineEvlogInstrumentation()` from `evlog/eve`, which evlog 3 replaces with the `@evlog/eve` extension for eve 1.0.
+  - `createLoggerStorage` and `applyDeprecatedAlias` imported from `evlog/toolkit`. Import `createLoggerStorage` from `evlog/toolkit/storage`, which does not warn.
+  - `createOTLPDrain()` without `recordShape` or `semanticConventions`, and `createPostHogDrain()` without `recordShape`, since evlog 3 changes their defaults to `'compact'` and `true`. Set them to `'json'` and `false` to keep the current output.
+
+  Like the existing warnings, these print once per process and stay silent in production, in tests, and with `EVLOG_NO_DEPRECATION_WARNINGS=1`.
+
+### Patch Changes
+
+- [#1184](https://github.com/evloghq/evlog/pull/1184) [`8199380`](https://github.com/evloghq/evlog/commit/819938098acd0442ceb58648213b609c28d72191) Thanks [@HugoRCD](https://github.com/HugoRCD)! - On Cloudflare Workers, Vercel, Netlify and AWS Lambda, a `createDrainPipeline` drain sends its buffered events when the request ends, instead of after `batch.intervalMs`, and the integration keeps the runtime alive with `waitUntil` until they are delivered or dropped. Before, the timer that sends the batch could die with the request: a Worker sending one event every 1.2 s with a 1 s interval delivered 0 of 21 events.
+
+  - Applies to the middleware integrations, `log.fork()`, standalone loggers created with `waitUntil`, Next's `after()`, and Nitro, including pipelines registered on the `evlog:drain` hook.
+  - Concurrent requests on one instance share the batch. A provider pause longer than `retry.maxDelayMs` drops the request's events as `rate-limited` rather than holding the instance.
+  - Long-lived servers that expose `waitUntil` (Nitro 3 on Node, `next start`) keep batching until `batch.intervalMs`.
+  - A pipeline that holds events past `batch.intervalMs` on one of these platforms, with no request-end flush in the process, logs one warning asking for the platform's `waitUntil`.
+
+- [#1145](https://github.com/evloghq/evlog/pull/1145) [`549e907`](https://github.com/evloghq/evlog/commit/549e907c8ca76f11164ee7aa8136d96f2d7de6bc) Thanks [@HugoRCD](https://github.com/HugoRCD)! - HTTP drains retry only failures that can succeed later, and wait as long as the provider asks.
+
+  - Retried: network errors, timeouts, and `408`, `429`, `502`, `503` and `504` responses, plus Datadog's `500`, which its intake documents as retryable. Any other status, such as a `400` for a malformed payload, is sent once. Inside `createDrainPipeline` a `400` used to cost `retry.maxAttempts` requests before the batch was dropped; it now goes to `onDropped` after one. A plain `500` is no longer retried outside Datadog.
+  - `Retry-After` (seconds or an HTTP date) replaces the backoff delay. In `createDrainPipeline`, a `Retry-After` longer than `retry.maxDelayMs` pauses the pipeline and keeps the batch buffered until the delay has passed, where it used to retry after 1 s and 3 s and then drop the batch. `flush()` does not wait out a pause: it hands the buffered events to `onDropped`.
+  - Retry delays are jittered, between half and all of the configured backoff.
+  - HyperDX, Sazabi and PostHog logs (`mode: 'logs'`) make one request per pipeline attempt, like the other adapters. Against a failing backend, one event cost 9 requests inside a default pipeline; it now costs 3.
+  - `httpPost` throws a `DrainDeliveryError` (exported from `evlog/toolkit`) carrying `status`, `retryable`, `retryAfterMs` and the response `headers`. The message is unchanged. A custom drain can throw one with `retryable: false` so the pipeline drops the batch without retrying. Plain errors thrown by a custom drain are retried as before.
+
+- [#1162](https://github.com/evloghq/evlog/pull/1162) [`6ec6f8f`](https://github.com/evloghq/evlog/commit/6ec6f8fbc4904243f8a5643e4f8ef8809fbf655c) Thanks [@HugoRCD](https://github.com/HugoRCD)! - The OTLP drain reads the `partialSuccess` an OTLP collector can return with a `2xx`, in JSON and protobuf responses. HyperDX, Sazabi and PostHog logs (`mode: 'logs'`) send through it and get the same handling.
+
+  - When the collector rejected records, the request fails with a `DrainDeliveryError` that is not retried and carries the count in `rejected`. Those records used to be lost without a log line. `sendBatchToOTLP` and `sendToOTLP` now throw in that case instead of resolving.
+  - In `createDrainPipeline`, `onDropped` gets the batch with reason `rejected`, and `drain.stats()` counts only the rejected records as dropped and the rest as delivered. A custom drain can do the same by throwing a `DrainDeliveryError` with `retryable: false` and `rejected`.
+  - A `partialSuccess` with only an `errorMessage` is logged with `console.warn`.
+
+- [#1145](https://github.com/evloghq/evlog/pull/1145) [`549e907`](https://github.com/evloghq/evlog/commit/549e907c8ca76f11164ee7aa8136d96f2d7de6bc) Thanks [@HugoRCD](https://github.com/HugoRCD)! - `createDrainPipeline` reports every event it drops.
+
+  - `onDropped(events, error, reason)` gets a third argument: `'buffer-full'`, `'rejected'` (a status such as `400` that no retry fixes), `'retries-exhausted'` or `'rate-limited'` (`flush()` ran during a provider's `Retry-After`). Existing two-argument callbacks keep working.
+  - Without `onDropped`, buffer overflow used to drop events with no log line. Every drop is now logged with `console.error`, at most once a minute with the count per reason, and once more on `flush()` for what is left.
+  - `drain.stats()` returns `{ delivered, dropped }`, the events delivered and dropped per reason since the pipeline was created.
+
+- [#1145](https://github.com/evloghq/evlog/pull/1145) [`549e907`](https://github.com/evloghq/evlog/commit/549e907c8ca76f11164ee7aa8136d96f2d7de6bc) Thanks [@HugoRCD](https://github.com/HugoRCD)! - The Sentry drain honours Sentry's rate limits per data category, like the official SDKs.
+
+  - It reads `X-Sentry-Rate-Limits` and `Retry-After` on every response, including accepted ones, and remembers them per DSN.
+  - While error events are limited, `issues: true` skips issues without sending them and logs one warning per limit window. The logs keep going out. Before, a burst of 500 errors made 500 issue requests while Sentry was dropping them.
+  - While logs are limited, `sendBatchToSentry` rejects without sending, with a `DrainDeliveryError` whose `retryAfterMs` is the remaining delay, so `createDrainPipeline` holds the batch until the limit expires.
+  - An issue Sentry rejects (such as a `400`) no longer stops the other issues of the batch. A transient failure still does.
+
+## 2.36.0
+
+### Minor Changes
+
+- [#1036](https://github.com/evloghq/evlog/pull/1036) [`9663cdd`](https://github.com/evloghq/evlog/commit/9663cdd360c0abd07f8ded504ff243a13ce5e419) Thanks [@HugoRCD](https://github.com/HugoRCD)! - The Better Stack adapter now sends a `message`, as Better Stack's own `@logtail/node` client does. Live tail headlines a line with it and Better Stack builds `_pattern` from it, so request events now group by route. An event without `message` gets the headline the pretty console prints, followed by the error message, for example `POST /api/checkout 402 in 104ms Payment failed`. An event with nothing to headline gets no `message`. A `message` already on the event, from a tagged log or `log.set({ message })`, is sent unchanged.
+
+- [#1020](https://github.com/evloghq/evlog/pull/1020) [`a3385c7`](https://github.com/evloghq/evlog/commit/a3385c73a1243ae4284d2ff5fca41da9e67b8704) Thanks [@HugoRCD](https://github.com/HugoRCD)! - `evlog/fastify` attaches the request logger to `request.evlog`, typed as `ForkableLogger`, so `request.evlog.set()`, `.fork()` and `.audit()` type-check. Fastify types `request.log` as its own logger, and a module augmentation cannot change the type of an existing property: `request.log.set()` failed with TS2339 even though it worked at runtime, and with `skipLibCheck: false` the published declarations reported TS2717. `request.log` still holds the evlog logger at runtime, so existing code keeps working. On a route that `include` or `exclude` filters out, or with `enabled: false`, `request.evlog` accepts every call and emits nothing. On `@nestjs/platform-fastify`, `evlog/nestjs` sets `request.evlog` the same way.
+
+- [#1110](https://github.com/evloghq/evlog/pull/1110) [`e2ac261`](https://github.com/evloghq/evlog/commit/e2ac2610ae5605469ef7794d7c787d4cdbc11b08) Thanks [@HugoRCD](https://github.com/HugoRCD)! - Add `errorHandler: false` to the `evlog/nuxt`, `evlog/nitro` and `evlog/nitro/v3` modules. evlog's Nitro error handler is then not registered, so your own Nitro `errorHandler` or the framework's default answers errors. The framework default can include the error's `data`, which carries `why`, `fix` and `link`, for example in development, so set your own `errorHandler` when they must stay private. Errors still reach the wide event. The default is unchanged.
+
+- [#1099](https://github.com/evloghq/evlog/pull/1099) [`3f0ba6b`](https://github.com/evloghq/evlog/commit/3f0ba6b3631a6f008635236dd40b62aaf7632b45) Thanks [@HugoRCD](https://github.com/HugoRCD)! - The `evlog/nuxt` module takes `client: false` for server-only apps: `evlog: { client: false }` in `nuxt.config.ts` skips the browser plugin, the client auto-imports (`log`, `setIdentity`, `clearIdentity`, `setMinLevel`) and `runtimeConfig.public.evlog`. The Nitro plugin, the error handler and the server auto-imports (`useLogger`, `log`, `createEvlogError`) stay registered, and `createEvlogError` and `parseError` stay auto-imported in app code. The default, `true`, keeps the current behavior.
+
+- [#1044](https://github.com/evloghq/evlog/pull/1044) [`e1e6dfe`](https://github.com/evloghq/evlog/commit/e1e6dfe36296bb8454e238163343abe60d27e1ea) Thanks [@Mystery01092000](https://github.com/Mystery01092000)! - `createRequestLogger()` now accepts `operation` in its options and puts it on the wide event, so a task, queue worker or cron job can name itself at creation time: `createRequestLogger({ operation: 'billing:sync', requestId })`. It is the same field `log.fork()` sets on a child. Before, the option was not part of `RequestLoggerOptions` and a cast that passed it was silently dropped.
+
+- [#1045](https://github.com/evloghq/evlog/pull/1045) [`2d1e756`](https://github.com/evloghq/evlog/commit/2d1e7565d203604ae77132bbd4428d707c52a17a) Thanks [@Mystery01092000](https://github.com/Mystery01092000)! - Add `sampling.minLevel`, a severity floor for wide events. `initLogger({ sampling: { minLevel: 'warn' } })` drops trace, debug and info wide events before sampling, from request loggers and from standalone `createLogger()` loggers such as jobs and workflows, and a `sampling.keep` rule or `keep` callback cannot bring them back. `error` and `fatal` events, and audit events, always pass this floor (error events still follow `sampling.rates`; fatal events are always kept). It works everywhere `sampling` is accepted: `initLogger()`, `evlog.config.ts`, the Nuxt and Nitro `evlog` options, the Vite plugin and Next.js. The top-level `minLevel` is unchanged and still applies to the `log` API only.
+
+### Patch Changes
+
+- [#1005](https://github.com/evloghq/evlog/pull/1005) [`b1a2570`](https://github.com/evloghq/evlog/commit/b1a25706ed2d9ec1a251c3da957f316710ee4afd) Thanks [@HugoRCD](https://github.com/HugoRCD)! - Split adapter batches at each provider's documented per-request limits. A batch above a limit was sent as one request and rejected (usually `413`), and the pipeline dropped it. It is now sent as several requests that each fit:
+
+  - Datadog: 1000 entries and 5 MB uncompressed per request (the byte cap is new).
+  - Sentry: 100 logs and 1 MiB of log payload per envelope (the byte cap is new).
+  - Axiom: 10,000 events per request.
+  - Better Stack: 10 MiB per request.
+  - PostHog `mode: 'events'`: request bodies under 20 MB on `/batch/`.
+
+  Batches within the limits send the same single request as before. Retry behavior is unchanged: the drain path keeps its default retries and the pipeline path sends one attempt unless `retries` is set. A single event larger than the limit is still sent on its own, so the provider decides what to do with it.
+
+- [#1060](https://github.com/evloghq/evlog/pull/1060) [`fb3df82`](https://github.com/evloghq/evlog/commit/fb3df82526dc7402c5d0aff663c78dac6721bfc3) Thanks [@orshih6](https://github.com/orshih6)! - `auditDiff` now reports changes to `Date`, `Set`, `Map` and `RegExp` fields as a `replace` (a `Date` is compared by timestamp, so an equal one emits nothing). Patch paths are now valid RFC 6901 JSON Pointers: `~` and `/` in keys are escaped as `~0` and `~1`, and operations on the root value use `''` instead of `'/'`. `redactPaths` still matches keys that contain `/` or `~`.
+
+- [#1042](https://github.com/evloghq/evlog/pull/1042) [`79882a2`](https://github.com/evloghq/evlog/commit/79882a2536fef4df8329817219062b843748adc1) Thanks [@onmax](https://github.com/onmax)! - The `creditCard` built-in no longer masks the digit groups of a UUID. A path such as `/api/orders/00000000-0000-4000-8000-000000000000` used to come out as `/api/orders/****4000-****0000`; it is now left as is. Card numbers written with spaces, hyphens or no separator are still masked to `****1111`.
+
+- [#1019](https://github.com/evloghq/evlog/pull/1019) [`2159dcf`](https://github.com/evloghq/evlog/commit/2159dcf190490be6e5448559fdbc40d545bd2f2a) Thanks [@HugoRCD](https://github.com/HugoRCD)! - `defineEvlogHook()` from `evlog/eve` now reads the v27 session events of eve 0.84 and later, eve 1.0 included. Before, it listened for the v26 names, which those versions refuse, so `eve build` failed with `Hook "hooks/evlog.ts" handles "message.received" was removed in session stream version 27`. The hook now registers the v26 names only on eve 0.83 and earlier. A turn now ends on `turn.settled` and a session on `session.ended`. Token usage comes from `usage.recorded`, tool calls from `call.requested` and `call.settled`, approvals and sign-ins from `interaction.opened` and `interaction.settled`, and the user message from `delivery.consumed`. The v26 events of eve 0.30 to 0.83 keep working.
+
+  eve 0.84 moved AI SDK runtime context from the `step.started` instrumentation event to OTel integrations, so `defineEvlogInstrumentation()` only applies before 0.84. On 0.84 and later, add `agent/instrumentation/evlog.ts` exporting `otelIntegration({ runtimeContext: evlogRuntimeContext })`, with `otelIntegration` from `eve/instrumentation/otel`. `evlogRuntimeContext` accepts that input, and returns nothing for a model attempt outside a turn instead of throwing.
+
+- [#1101](https://github.com/evloghq/evlog/pull/1101) [`84873d5`](https://github.com/evloghq/evlog/commit/84873d5c1b38d550ff7ef6213f93736b21338adc) Thanks [@HugoRCD](https://github.com/HugoRCD)! - The `evlog` executable runs from a directory whose `package.json` does not parse. Before, it stopped with `ERR_INVALID_PACKAGE_CONFIG` before reaching the CLI.
+
+- [#1030](https://github.com/evloghq/evlog/pull/1030) [`97998c6`](https://github.com/evloghq/evlog/commit/97998c617073481640d9ffd528e7ab4c7ccaf930) Thanks [@OskarLebuda](https://github.com/OskarLebuda)! - Redaction is 2 to 3.7 times faster on typical wide events. A built-in pattern now runs on a string only when the string can match it (long enough, and holding the characters the pattern needs), and plain JSON-shaped events are copied without `structuredClone`. Events holding a `Date`, a `Map`, a class instance or a shared reference still go through `structuredClone`. Redacted output is unchanged.
+
+- [#1011](https://github.com/evloghq/evlog/pull/1011) [`6ab90fd`](https://github.com/evloghq/evlog/commit/6ab90fd2a824e1ac2234d6266bc50699e3728b48) Thanks [@adelrodriguez](https://github.com/adelrodriguez)! - Type `log.fork()` as always present on the request logger that an integration attaches: `c.get('log')` on Hono, `req.log` on Express and NestJS, `log` in Elysia handlers, `context.get(loggerContext)` on React Router and `context.log` on oRPC. Before, `fork` was optional there, so `c.get('log').fork(...)` failed a strict type check and needed `fork!` or `fork?.`. The new `ForkableLogger` type from `evlog` describes this logger, for example in SvelteKit's `App.Locals`. `useLogger()` still returns `AuditableLogger` with an optional `fork`, because inside `log.fork()` work it returns the forked logger, which has no `fork`.
+
+- [#1108](https://github.com/evloghq/evlog/pull/1108) [`af7f8b4`](https://github.com/evloghq/evlog/commit/af7f8b4d278f51f469d5a4c7b09c56b26b355c2b) Thanks [@HugoRCD](https://github.com/HugoRCD)! - Fix the fs drain losing events when `maxFiles` and `maxSizePerFile` are both set. Once cleanup deleted the day's unsuffixed file (`2026-03-14.jsonl`), the next write recreated it, and because that file sorts oldest, the same cleanup deleted it straight away, so every later event that day was lost. The drain now appends to the day's newest file and rotates to the next index from there.
+
+- [#1072](https://github.com/evloghq/evlog/pull/1072) [`9aba917`](https://github.com/evloghq/evlog/commit/9aba91729960585f4e6f2f8279a1d2f344341881) Thanks [@HugoRCD](https://github.com/HugoRCD)! - `createDrainPipeline` from `evlog/pipeline`, and the `AuditActor` and `AuditFields` types from `evlog`, show their documentation again in the published types and in editor hovers. Each doc block sat directly on top of another one, so TypeScript attached it to nothing. `createDrainPipeline` gets its description and usage example back, `AuditActor` the meaning of each actor field, and `AuditFields` the description of each reserved audit field.
+
+- [#1035](https://github.com/evloghq/evlog/pull/1035) [`6a5f8ab`](https://github.com/evloghq/evlog/commit/6a5f8ab3a48df514bf946a98398be59b2e33c11d) Thanks [@HugoRCD](https://github.com/HugoRCD)! - The Nitro plugin (`evlog/nitro` and `evlog/nitro/v3`, so the Nuxt module too) no longer clears a drain that another Nitro plugin set with `initLogger({ drain })`. Nitro does not await plugins, so evlog's plugin finished after a synchronous plugin and reset the global drain. Request events still reached `evlog:drain` hooks, but standalone loggers (`createLogger`, or `createRequestLogger` in a scheduled task or queue worker) drained nowhere. The drain registered before evlog's plugin settles is now kept.
+
+- [#1082](https://github.com/evloghq/evlog/pull/1082) [`c0fa77f`](https://github.com/evloghq/evlog/commit/c0fa77f6cccb3df0f140a15c914c524665daf894) Thanks [@HugoRCD](https://github.com/HugoRCD)! - Widen the optional `nitro` peer range so that `nitro@3.0.261103-rc` and stable Nitro 3 releases such as `nitro@3.0.0` install without a peer conflict. Before, npm failed with ERESOLVE and pnpm printed a peer warning when a project used either with evlog 2.x.
+
+- [#1098](https://github.com/evloghq/evlog/pull/1098) [`7f6748a`](https://github.com/evloghq/evlog/commit/7f6748a3bd36ce45550e59b48361169de05d5d4b) Thanks [@HugoRCD](https://github.com/HugoRCD)! - `evlog/nitro/v3` now emits a streamed response's wide event (`text/event-stream`, NDJSON, chunked, AI SDK UI streams) once its body ends or the client leaves, instead of when the headers are sent. Fields set with `log.set()` and errors recorded while the body streams now land on the event instead of being dropped with a `log.set() called after the wide event was emitted` warning, and the event keeps the status the response was sent with. This uses h3's `onDispose`, so it needs h3 2.0.1 or later; older Nitro v3 prereleases keep the header-time emit.
+
+- [#1011](https://github.com/evloghq/evlog/pull/1011) [`6ab90fd`](https://github.com/evloghq/evlog/commit/6ab90fd2a824e1ac2234d6266bc50699e3728b48) Thanks [@adelrodriguez](https://github.com/adelrodriguez)! - `log.fork(label, fn)` now runs `fn` on a request that evlog does not log. Before, on an Elysia route that `exclude` or `include` filters out, or with `enabled: false`, `log` had no `fork`, so `log.fork!(...)` threw `log.fork is not a function` and the route answered 500. The work runs and emits no event. With `waitUntil`, evlog registers the work there, as it does on a logged request. If the work throws, evlog reports the error with `console.error` and `log.fork()` still resolves.
+
+- [#1043](https://github.com/evloghq/evlog/pull/1043) [`c87e32f`](https://github.com/evloghq/evlog/commit/c87e32fd1661a30e95f4bba8744231f4c19eeccc) Thanks [@onmax](https://github.com/onmax)! - `parseError()` now keeps the `why`, `fix` and `link` an `Error` carries as its own properties. An error class that sets `fix` on itself and also has a `data` property, even `undefined`, used to come back with `fix: undefined`. Guidance found in the payload still wins.
+
+- [#1094](https://github.com/evloghq/evlog/pull/1094) [`00e127e`](https://github.com/evloghq/evlog/commit/00e127e67d17453fb43865a21f3bf3ae6b52cc4c) Thanks [@HugoRCD](https://github.com/HugoRCD)! - Widen the optional `@nestjs/common`, `@nestjs/core`, `elysia`, `effect`, `hono`, and `next` peer ranges so that the patch versions they already accepted install without a peer conflict. The floors are `@nestjs/common`/`@nestjs/core` >=11.2.8, `elysia` >=1.4.31, `effect` ^4.1.2, `hono` >=4.13.17, and `next` >=16.4.5.
+
+- [#1061](https://github.com/evloghq/evlog/pull/1061) [`8c313b5`](https://github.com/evloghq/evlog/commit/8c313b51c6436c649a4ab31b63166eb2ecc15bab) Thanks [@evlogai](https://github.com/apps/evlogai)! - Sentry logs now carry the reserved `user.id` attribute when the wide event has a user, the same attribute the official Sentry SDK sets from its user scope. The log item container also carries `version: 2`, as the Sentry logs protocol recommends. Before, the id only appeared under the `userId` key.
+
+- [#1015](https://github.com/evloghq/evlog/pull/1015) [`64bac43`](https://github.com/evloghq/evlog/commit/64bac43b0d5153b41ef01fa56304937643b8f70f) Thanks [@HugoRCD](https://github.com/HugoRCD)! - On Hono, React Router and SvelteKit, a request that evlog does not log now gets a logger that accepts every call and emits nothing, on `c.get('log')`, `context.get(loggerContext)` and `event.locals.log`. This covers a route that `include` or `exclude` filters out, and every route after `initLogger({ enabled: false })`. Before, nothing was attached: `c.get('log').set(...)` threw a `TypeError`, the documented Hono `onError` handler threw as well so the request got no response, and `context.get(loggerContext)` threw in React Router loaders. `log.fork()` still runs its work on these requests. `useLogger()` still throws on them.
+
 ## 2.35.1
 
 ### Patch Changes

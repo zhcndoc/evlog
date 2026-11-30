@@ -30,6 +30,8 @@ interface SvelteKitRequestEvent {
   request: Request
   url: URL
   locals: Record<string, any>
+  /** Set by the Cloudflare and Netlify adapters; `context.waitUntil` keeps the runtime alive after the response. */
+  platform?: { context?: { waitUntil?: (promise: Promise<unknown>) => void } }
 }
 
 const integration = defineFrameworkIntegration<SvelteKitRequestEvent>({
@@ -42,6 +44,10 @@ const integration = defineFrameworkIntegration<SvelteKitRequestEvent>({
   }),
   attachLogger: (event, logger) => {
     event.locals.log = logger
+  },
+  extractWaitUntil: ({ platform }) => {
+    const context = platform?.context
+    return typeof context?.waitUntil === 'function' ? context.waitUntil.bind(context) : undefined
   },
   storage,
 })
@@ -71,6 +77,17 @@ function isRequestLogger(value: unknown): value is RequestLogger {
   return isPlainObject(value)
     && typeof value.error === 'function'
     && typeof value.emit === 'function'
+}
+
+/**
+ * Kit's `redirect()` and 4xx `error()` are control flow Kit turns into the response, not application errors.
+ * Matched by shape: a built app bundles its own copy of Kit, so `isRedirect()` / `isHttpError()` imported here miss its instances.
+ */
+function isSvelteKitControlFlow(value: unknown): value is { status: number } {
+  return isPlainObject(value)
+    && !(value instanceof Error)
+    && typeof value.status === 'number'
+    && (typeof value.location === 'string' || (isPlainObject(value.body) && typeof value.body.message === 'string' && value.status < 500))
 }
 
 interface ContextEvlogError {
@@ -157,7 +174,7 @@ export function evlog(options: EvlogSvelteKitOptions = {}): SvelteKitHandle {
 
     if (skipped) {
       event.locals.log = logger
-      return await resolve(event)
+      return await runWith(() => resolve(event))
     }
 
     return runWith(async () => {
@@ -181,6 +198,11 @@ export function evlog(options: EvlogSvelteKitOptions = {}): SvelteKitHandle {
 
         return finishResponse(response)
       } catch (error) {
+        if (isSvelteKitControlFlow(error)) {
+          await finish({ status: error.status })
+          throw error
+        }
+
         await finish({ error: error instanceof Error ? error : new Error(String(error)) })
 
         // Return structured JSON for EvlogError (like NextJS withEvlog / Nuxt errorHandler)

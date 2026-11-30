@@ -2,68 +2,49 @@ import githubExtension from '@github-tools/eve-extension'
 import type { ApprovalContext, ApprovalStatus } from 'eve/tools/approval'
 import { GITHUB_CONNECTOR } from '../lib/github/credentials'
 import { createLabelPolicy, writePolicy } from '../lib/github/label-approval'
+import { outboundDenial } from '../lib/github/outbound'
 import { createPullRequestPolicy } from '../lib/github/pull-request-approval'
 import { homeRepository } from '../lib/repo'
-import { isAutonomous, MAINTAINER_GITHUB_LOGIN } from '../lib/trust'
+import { ESCALATION_GITHUB_LOGIN, isAutonomous } from '../lib/trust'
 
 /**
- * Every tool here is carried in the prompt on every turn, whatever the turn is
- * about, so the list stays at what the agent's instructions and skills actually
- * reach for. A capability that reads well on paper and is never called is paid
- * for on every request; add one back when a run needs it, not in anticipation.
+ * `preset: 'auto'` lists only the tools a session's first request needs, and
+ * defers the rest behind `eve__search`. These writes stay out of reach whatever
+ * the routing picks: merges, releases (AGENTS.md forbids an agent creating
+ * one), branch and file writes (code ships through `git__push` from the
+ * sandbox), CI control, deletions, gists and reactions.
  */
-const TOOLS = [
-  // Repository and code
-  'getRepository',
-  'getRepositoryTree',
-  'getFileContent',
-  'searchCode',
-  'getBlame',
-  'listCommits',
-
-  // Issues
-  'searchIssues',
-  'listIssues',
-  'getIssueContext',
-  'listIssueComments',
-  'createIssue',
-  'updateIssue',
-  'closeIssue',
-  'addIssueComment',
-  'updateIssueComment',
-
-  // Triage
-  'listLabels',
-  'createLabel',
-  'updateLabel',
-  'addLabels',
-  'removeLabel',
-  'addAssignees',
-  'removeAssignees',
-
-  // Pull requests
-  'listPullRequests',
-  'getPullRequestContext',
-  'listPullRequestFiles',
-  'listPullRequestReviews',
-  'createPullRequest',
-  'updatePullRequest',
-  'addPullRequestComment',
-  'updatePullRequestComment',
-  'createPullRequestReview',
-  'requestReviewers',
-
-  // Discussions
-  'listDiscussions',
-  'getDiscussion',
-  'addDiscussionComment',
-
-  // Releases, read only: AGENTS.md forbids agents from creating one
-  'listReleases',
-
-  // CI, read only — diagnose a red build, never restart or cancel one
-  'listCheckRuns',
-  'getCiFailureContext',
+const EXCLUDED_WRITES = [
+  'mergePullRequest',
+  'enablePullRequestAutoMerge',
+  'disablePullRequestAutoMerge',
+  'updatePullRequestBranch',
+  'createRelease',
+  'updateRelease',
+  'deleteRelease',
+  'createBranch',
+  'deleteBranch',
+  'createOrUpdateFile',
+  'editFiles',
+  'createRepository',
+  'forkRepository',
+  'triggerWorkflow',
+  'rerunWorkflowRun',
+  'cancelWorkflowRun',
+  'createCommitStatus',
+  'deleteIssueComment',
+  'deletePullRequestComment',
+  'deleteLabel',
+  'addSubIssue',
+  'replyToReviewComment',
+  'resolveReviewThread',
+  'addCommentReaction',
+  'addIssueReaction',
+  'markNotificationRead',
+  'createGist',
+  'updateGist',
+  'deleteGist',
+  'createGistComment',
 ] as const
 
 /**
@@ -81,41 +62,58 @@ function autonomousWrite(ctx: ApprovalContext): ApprovalStatus {
   return isAutonomous(ctx.session.auth.current) ? 'not-applicable' : policy(ctx)
 }
 
-/** Escalation: an autonomous turn assigns the issue to the maintainer, and no one else. */
+/** Escalation: an autonomous turn assigns the issue to the escalation login, and no one else. */
 function assignPolicy(ctx: ApprovalContext): ApprovalStatus {
   if (isAutonomous(ctx.session.auth.current)) {
     const assignees = (ctx.toolInput as { assignees?: unknown } | undefined)?.assignees
     const ok = Array.isArray(assignees)
       && assignees.length > 0
-      && assignees.every((assignee) => String(assignee).toLowerCase() === MAINTAINER_GITHUB_LOGIN)
-    return ok ? 'not-applicable' : { type: 'denied', reason: `Autonomous turns may only assign ${MAINTAINER_GITHUB_LOGIN}.` }
+      && assignees.every((assignee) => String(assignee).toLowerCase() === ESCALATION_GITHUB_LOGIN)
+    return ok ? 'not-applicable' : { type: 'denied', reason: `Autonomous turns may only assign ${ESCALATION_GITHUB_LOGIN}.` }
   }
   return policy(ctx)
+}
+
+type Policy = (ctx: ApprovalContext) => ApprovalStatus
+
+/** Refuses a write whose text breaks a mechanical rule, before any approval card. */
+function checked(next: Policy): Policy {
+  return (ctx) => {
+    const reason = outboundDenial(ctx.toolName, ctx.toolInput)
+    return reason ? { type: 'denied', reason } : next(ctx)
+  }
 }
 
 export default githubExtension({
   connector: GITHUB_CONNECTOR,
   context: homeRepository(),
-  include: [...TOOLS],
-  // Omitted write tools keep the default always(): closeIssue, createPullRequestReview.
-  // Connect scopes are derived from `include` (createLabel → issues:write) in sdk ≥ 1.11.1.
+  preset: 'auto',
+  exclude: [...EXCLUDED_WRITES],
+  // A person's own GitHub access bounds what their turn does; schedules and autonomous triage run as the App.
+  actAs: 'caller',
+  // GitHub refuses a review request to a pull request's author, so a PR opened as the caller could never be sent to them for review.
+  overrides: { createPullRequest: { actAs: 'app' } },
+  // The default `{origin}` links the Slack thread, which a public pull request should not carry.
+  attribution: { footer: 'Generated by {app} for {requester} from {channel}.' },
+  // Write tools without a policy keep the default always(): closeIssue.
   requireApproval: {
     // Reversible and harmless on every kind of run; a card here only slows the PR flow down.
     requestReviewers: (): ApprovalStatus => 'not-applicable',
-    createPullRequest: (ctx: ApprovalContext) => createPullRequestPolicy(ctx.session.auth.current, ctx.toolInput),
-    updatePullRequest: policy,
-    createIssue: autonomousWrite,
-    updateIssue: policy,
-    addIssueComment: policy,
-    updateIssueComment: policy,
-    addPullRequestComment: policy,
-    updatePullRequestComment: policy,
-    addDiscussionComment: policy,
+    createPullRequest: checked((ctx: ApprovalContext) => createPullRequestPolicy(ctx.session.auth.current, ctx.toolInput)),
+    updatePullRequest: checked(policy),
+    createIssue: checked(autonomousWrite),
+    updateIssue: checked(policy),
+    addIssueComment: checked(policy),
+    updateIssueComment: checked(policy),
+    addPullRequestComment: checked(policy),
+    updatePullRequestComment: checked(policy),
+    addDiscussionComment: checked(policy),
     addAssignees: assignPolicy,
     removeAssignees: policy,
     addLabels: autonomousWrite,
     removeLabel: policy,
     createLabel: (ctx: ApprovalContext) => createLabelPolicy(ctx.session.auth.current, ctx.toolInput),
     updateLabel: policy,
+    createPullRequestReview: checked(() => 'user-approval'),
   },
 })

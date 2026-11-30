@@ -1,8 +1,11 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi, onTestFinished } from 'vitest'
+import { error, redirect } from '@sveltejs/kit'
 import { initLogger } from '../../src/logger'
 import type { RequestLogger } from '../../src/types'
 import { evlog, evlogHandleError, createEvlogHooks, useLogger } from '../../src/sveltekit/index'
+import { createDrainPipeline } from '../../src/pipeline'
 import { EvlogError } from '../../src/error'
+import { definePlugin } from '../../src/shared/plugin'
 import {
   assertDrainCalledWith,
   assertEnrichBeforeDrain,
@@ -13,7 +16,7 @@ import {
   waitForDrainCalls,
 } from '../helpers/framework'
 import { defined, getDrainCallArg } from '../helpers/defined'
-import { describeStandardHttpMatrix } from '../helpers/frameworkMatrix'
+import { EXCLUDED_AUDIT_PATH, describeStandardHttpMatrix, recordMatrixAudit } from '../helpers/frameworkMatrix'
 
 function createMockEvent(method = 'GET', path = '/api/test', headers: Record<string, string> = {}) {
   const reqHeaders = new Headers(headers)
@@ -36,7 +39,13 @@ describeStandardHttpMatrix({
       async fire(req) {
         const event = createMockEvent(req.method || 'GET', req.path, req.headers || {})
         const resolve = createMockResolve()
-        await handle({ event, resolve })
+        await handle({
+          event,
+          resolve: (ev) => {
+            if (req.path === EXCLUDED_AUDIT_PATH) recordMatrixAudit(useLogger())
+            return resolve(ev)
+          },
+        })
         return { status: 200 }
       },
     })
@@ -161,6 +170,50 @@ describe('evlog/sveltekit', () => {
     })
 
     await expect(handle({ event, resolve })).rejects.toThrow('Unexpected crash')
+  })
+
+  // A built app bundles its own copy of Kit, so what it throws is not an instance of the Kit evlog imports
+  const throwRedirectFromAnotherKitCopy = () => {
+    throw { status: 303, location: '/login' }
+  }
+
+  it.each([
+    ['a redirect', () => redirect(303, '/login'), { status: 303, location: '/login' }],
+    ['an http error', () => error(403, 'Admin access required'), { status: 403, body: { message: 'Admin access required' } }],
+    ['a redirect from another copy of Kit', throwRedirectFromAnotherKitCopy, { status: 303, location: '/login' }],
+  ])('logs %s thrown by a later hook with its own status and rethrows it', async (_, throwFromResolve, thrown) => {
+    const { drain } = createPipelineSpies()
+    const onRequestFinish = vi.fn()
+    const handle = evlog({ drain, plugins: [definePlugin({ name: 'lifecycle', onRequestFinish })] })
+    const resolve = vi.fn(throwFromResolve)
+
+    await expect(handle({ event: createMockEvent('GET', '/admin'), resolve })).rejects.toMatchObject(thrown)
+    await waitForDrainCalls(drain)
+
+    const emitted = defined(findEventViaDrain(drain, e => e.path === '/admin'), 'event')
+    expect(emitted.status).toBe(thrown.status)
+    expect(emitted.level).toBe('info')
+    expect(emitted.error).toBeUndefined()
+    expect(onRequestFinish).toHaveBeenCalledOnce()
+  })
+
+  const throwResponse = () => {
+    throw new Response('Forbidden', { status: 403 })
+  }
+
+  it.each([
+    ['a 5xx http error', () => error(503, 'Database unavailable')],
+    ['a Response', throwResponse],
+  ])('logs %s thrown by a later hook as an error', async (_, throwFromResolve) => {
+    const { drain } = createPipelineSpies()
+    const handle = evlog({ drain })
+    const resolve = vi.fn(throwFromResolve)
+
+    await expect(handle({ event: createMockEvent('GET', '/admin'), resolve })).rejects.toBeDefined()
+    await waitForDrainCalls(drain)
+
+    const emitted = defined(findEventViaDrain(drain, e => e.path === '/admin'), 'http error event')
+    expect(emitted.level).toBe('error')
   })
 
   it('intercepts 500 response when handleError logged an EvlogError', async () => {
@@ -692,5 +745,25 @@ describe('evlog/sveltekit', () => {
 
     expect(warnSpy.mock.calls.some(([message]) => String(message).includes('Keys dropped: ai'))).toBe(false)
     expect(findEventViaDrain(drain, e => e.path === '/api/chat')?.ai).toEqual({ calls: 1, totalTokens: 42 })
+  })
+})
+
+describe('evlog/sveltekit platform waitUntil', () => {
+  it('registers the request-end flush with event.platform.context.waitUntil on Cloudflare', async () => {
+    vi.stubGlobal('navigator', { userAgent: 'Cloudflare-Workers' })
+    onTestFinished(() => {
+      vi.unstubAllGlobals()
+    })
+    initLogger({ silent: true, _suppressDrainWarning: true } as Parameters<typeof initLogger>[0])
+    const send = vi.fn().mockResolvedValue(undefined)
+    const drain = createDrainPipeline({ batch: { size: 50, intervalMs: 60_000 } })(send)
+    const waitUntil = vi.fn()
+    const event = { ...createMockEvent('GET', '/api/orders'), platform: { context: { waitUntil } } }
+
+    await evlog({ drain })({ event, resolve: createMockResolve() })
+
+    expect(waitUntil).toHaveBeenCalledOnce()
+    await waitUntil.mock.calls[0]?.[0]
+    expect(send).toHaveBeenCalledOnce()
   })
 })

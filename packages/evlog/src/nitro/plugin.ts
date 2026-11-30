@@ -11,6 +11,7 @@ import { enrichErrorStackForDev } from '../shared/enrich-error-stack.node'
 import { shouldLog, getServiceForPath, extractErrorStatus, type NitroPluginEvlogConfig } from '../nitro'
 import { normalizeRedactConfig } from '../redact'
 import { evlogFileConfigPlugins, flushEvlogFileConfigDrain, withEvlogFileConfig } from '../shared/fileConfig'
+import { flushPendingDrains } from '../shared/shutdown'
 import { resolveEvlogConfigForNitroPlugin, setActiveNitroRuntime } from '../shared/nitroConfigBridge'
 import { bindStreamingResponseLifecycle, shouldDeferEmitForResponse } from '../shared/streamResponse'
 import { startStreamServer, type StreamServerOptions } from '../stream'
@@ -59,6 +60,11 @@ async function emitWithTailSampling(
 
 const DEFAULT_TRANSPORT_ENDPOINT = '/api/_evlog/ingest'
 
+/** Route filters are for request logs: a request that recorded an audit still emits it. */
+function shouldEmitRequest(e: ServerEvent, requestLog: RequestLogger): boolean {
+  return e.context._evlogShouldEmit === true || requestLog.getContext().audit !== undefined
+}
+
 /**
  * The client transport endpoint answers each batch with a 204, and the client
  * events it carries are already logged on their own. A successful request to
@@ -95,6 +101,7 @@ export default defineNitroPlugin(async (nitroApp) => {
     _suppressDrainWarning: true,
   })
   nitroApp.hooks.hook('close', flushEvlogFileConfigDrain)
+  nitroApp.hooks.hook('close', () => flushPendingDrains())
 
   // When `evlog.stream` is set (or auto-on in dev), boot the mini stream
   // server and hook every drained event into it. The server runs on its
@@ -129,7 +136,6 @@ export default defineNitroPlugin(async (nitroApp) => {
     // without throwing.  Filtering is enforced at emit time instead.
     e.context._evlogShouldEmit = shouldLog(e.path, evlogConfig?.include, evlogConfig?.exclude)
 
-    // Successful client transport batches are quiet; failures still emit.
     e.context._evlogQuietOnSuccess = transportEndpoint !== undefined && e.path.split('?')[0] === transportEndpoint
 
     // Store start time for duration calculation in tail sampling
@@ -137,7 +143,6 @@ export default defineNitroPlugin(async (nitroApp) => {
 
     const requestLog = createDeferredRequestLogger(e)
 
-    // Apply route-based service configuration if a matching route is found
     const routeService = getServiceForPath(e.path, evlogConfig?.routes)
     if (routeService) {
       requestLog.set({ service: routeService })
@@ -149,10 +154,8 @@ export default defineNitroPlugin(async (nitroApp) => {
   nitroApp.hooks.hook('error', async (error, { event }) => {
     const e = event as ServerEvent | undefined
     if (!e) return
-    if (!e.context._evlogShouldEmit) return
-
     const requestLog = e.context.log as RequestLogger | undefined
-    if (!requestLog) return
+    if (!requestLog || !shouldEmitRequest(e, requestLog)) return
 
     e.context._evlogEmitting = true
     try {
@@ -177,10 +180,10 @@ export default defineNitroPlugin(async (nitroApp) => {
 
   nitroApp.hooks.hook('afterResponse', async (event) => {
     const e = event as ServerEvent
-    if (e.context._evlogEmitted || e.context._evlogEmitting || !e.context._evlogShouldEmit) return
+    if (e.context._evlogEmitted || e.context._evlogEmitting) return
 
     const requestLog = e.context.log as RequestLogger | undefined
-    if (!requestLog) return
+    if (!requestLog || !shouldEmitRequest(e, requestLog)) return
 
     const emitSuccessResponse = async () => {
       const status = getResponseStatus(e)

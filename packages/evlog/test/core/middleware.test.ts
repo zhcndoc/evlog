@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi, onTestFinished } from 'vitest'
 import type { DrainContext } from '../../src/types'
 import { initLogger } from '../../src/logger'
 import { createDrainPipeline } from '../../src/pipeline'
@@ -71,24 +71,69 @@ describe('createMiddlewareLogger', () => {
     expect(skipped).toBe(true)
   })
 
-  it.each(['disabled', 'excluded', 'not-included'])(
-    'accepts audit calls without emitting when logging is %s', async (mode) => {
-      const { drain } = createPipelineSpies()
-      initLogger({ enabled: mode !== 'disabled', drain, silent: true })
+  it('accepts audit calls without emitting when logging is disabled', async () => {
+    const { drain } = createPipelineSpies()
+    initLogger({ enabled: false, drain, silent: true })
+    const { logger, finish, skipped } = createMiddlewareLogger({ method: 'GET', path: '/health' })
+
+    expect(skipped).toBe(true)
+    expect(() => logger.audit({ action: 'health.read', actor: { type: 'user', id: 'u1' } })).not.toThrow()
+    expect(() => logger.audit.deny('denied', { action: 'health.read', actor: { type: 'user', id: 'u1' } })).not.toThrow()
+    expect(await finish({ status: 200 })).toBeNull()
+    expect(drain).not.toHaveBeenCalled()
+  })
+
+  it.each(['excluded', 'not-included'])(
+    'drains each audit as its own event through the request pipeline when the route is %s', async (mode) => {
+      const { drain, enrich } = createPipelineSpies()
+      initLogger({ drain, silent: true })
       const { logger, finish, skipped } = createMiddlewareLogger({
-        method: 'GET', path: '/health',
-        exclude: mode === 'excluded' ? ['/health'] : undefined,
+        method: 'POST', path: '/internal/tokens', requestId: 'req-filtered',
+        headers: { 'user-agent': 'test-agent/1' },
+        exclude: mode === 'excluded' ? ['/internal/**'] : undefined,
         include: mode === 'not-included' ? ['/api/**'] : undefined,
+        routes: { '/internal/**': { service: 'identity' } },
+        enrich,
       })
 
       expect(skipped).toBe(true)
-      expect(() => logger.audit({ action: 'health.read', actor: { type: 'user', id: 'u1' } })).not.toThrow()
-      expect(() => logger.audit.deny('denied', { action: 'health.read', actor: { type: 'user', id: 'u1' } })).not.toThrow()
+      logger.audit({ action: 'token.create', actor: { type: 'user', id: 'u1' }, target: { type: 'token', id: 't1' } })
+      logger.audit.deny('Missing scope', { action: 'token.delete', actor: { type: 'user', id: 'u1' }, target: { type: 'token', id: 't2' } })
       expect(logger.getContext()).toEqual({})
       expect(await finish({ status: 200 })).toBeNull()
-      expect(drain).not.toHaveBeenCalled()
+
+      await waitForDrainCalls(drain, 2)
+      const events = drain.mock.calls.map(([ctx]) => ctx.event)
+      expect(events.map(e => [e.audit?.action, e.audit?.outcome, e.audit?.reason])).toEqual([
+        ['token.create', 'success', undefined],
+        ['token.delete', 'denied', 'Missing scope'],
+      ])
+      for (const event of events) {
+        expect(event).toMatchObject({ method: 'POST', path: '/internal/tokens', requestId: 'req-filtered', service: 'identity' })
+      }
+      expect(enrich.mock.calls.map(([ctx]) => ctx.headers?.['user-agent'])).toEqual(['test-agent/1', 'test-agent/1'])
     },
   )
+
+  it('registers the audit of a filtered route with waitUntil before an async enrich settles', async () => {
+    const { drain } = createPipelineSpies()
+    initLogger({ drain, silent: true })
+    const enrichGate = Promise.withResolvers<void>()
+    const waitUntil = vi.fn()
+    const { logger } = createMiddlewareLogger({
+      method: 'POST', path: '/internal/tokens', exclude: ['/internal/**'],
+      enrich: () => enrichGate.promise,
+      waitUntil,
+    })
+
+    logger.audit({ action: 'token.create', actor: { type: 'user', id: 'u1' } })
+    expect(waitUntil).toHaveBeenCalledOnce()
+    expect(drain).not.toHaveBeenCalled()
+
+    enrichGate.resolve()
+    await defined(waitUntil.mock.calls[0], 'waitUntil registration')[0]
+    expect(drain).toHaveBeenCalledOnce()
+  })
 
   it('does not skip when path matches include patterns', () => {
     const { skipped } = createMiddlewareLogger({
@@ -484,9 +529,15 @@ describe('createMiddlewareLogger', () => {
       expect(drainSettled).toBe(true)
     })
 
-    it('registers pipeline settled() with waitUntil so buffered batches are delivered', async () => {
+    it('sends a pipeline batch at request end and keeps waitUntil open until it is delivered', async () => {
+      vi.stubEnv('VERCEL', '1')
+
+      onTestFinished(() => vi.unstubAllEnvs())
       await withFakeTimers(async () => {
-        const send = vi.fn().mockResolvedValue(undefined)
+        let accept!: () => void
+        const send = vi.fn(() => new Promise<void>((resolve) => {
+          accept = resolve
+        }))
         const drain = createDrainPipeline<DrainContext>({ batch: { size: 10, intervalMs: 1000 } })(send)
         const waitUntil = vi.fn()
 
@@ -499,20 +550,86 @@ describe('createMiddlewareLogger', () => {
 
         await finish({ status: 200 })
 
-        expect(waitUntil).toHaveBeenCalledTimes(2)
-        const [settledPromise] = defined(waitUntil.mock.calls[1], 'settled registration')
+        expect(waitUntil).toHaveBeenCalledOnce()
         let delivered = false
-        void (settledPromise as Promise<void>).then(() => {
+        void (defined(waitUntil.mock.calls[0], 'waitUntil registration')[0] as Promise<void>).then(() => {
           delivered = true
         })
 
         await vi.advanceTimersByTimeAsync(0)
+        expect(send).toHaveBeenCalledOnce()
         expect(delivered).toBe(false)
-        expect(send).not.toHaveBeenCalled()
 
-        await vi.advanceTimersByTimeAsync(1000)
+        accept()
+        await vi.advanceTimersByTimeAsync(0)
         expect(delivered).toBe(true)
-        expect(send).toHaveBeenCalledTimes(1)
+        expect(drain.pending).toBe(0)
+      })
+    })
+
+    it('leaves a pipeline batch to batch.intervalMs on a long-lived server that exposes waitUntil', async () => {
+      for (const name of ['VERCEL', 'NETLIFY', 'AWS_LAMBDA_FUNCTION_NAME']) vi.stubEnv(name, '')
+      onTestFinished(() => vi.unstubAllEnvs())
+      await withFakeTimers(async () => {
+        const send = vi.fn().mockResolvedValue(undefined)
+        const drain = createDrainPipeline<DrainContext>({ batch: { size: 10, intervalMs: 1000 } })(send)
+        const waitUntil = vi.fn()
+
+        const { finish } = createMiddlewareLogger({ method: 'GET', path: '/api/test', drain, waitUntil })
+        await finish({ status: 200 })
+
+        let settled = false
+        void (defined(waitUntil.mock.calls[0], 'waitUntil registration')[0] as Promise<void>).then(() => {
+          settled = true
+        })
+        await vi.advanceTimersByTimeAsync(999)
+        expect(send).not.toHaveBeenCalled()
+        expect(settled).toBe(false)
+
+        await vi.advanceTimersByTimeAsync(1)
+        expect(send).toHaveBeenCalledOnce()
+        expect(settled).toBe(true)
+      })
+    })
+
+    it('delivers a pipeline batch before finish() resolves on AWS Lambda without waitUntil', async () => {
+      for (const name of ['VERCEL', 'NETLIFY']) vi.stubEnv(name, '')
+      vi.stubEnv('AWS_LAMBDA_FUNCTION_NAME', 'orders')
+      onTestFinished(() => vi.unstubAllEnvs())
+      await withFakeTimers(async () => {
+        let accept!: () => void
+        const send = vi.fn(() => new Promise<void>((resolve) => {
+          accept = resolve
+        }))
+        const drain = createDrainPipeline<DrainContext>({ batch: { size: 10, intervalMs: 5000 } })(send)
+        const { finish } = createMiddlewareLogger({ method: 'GET', path: '/api/test', drain })
+
+        let finished = false
+        const done = finish({ status: 200 }).then(() => {
+          finished = true
+        })
+        await vi.advanceTimersByTimeAsync(0)
+        expect(send).toHaveBeenCalledOnce()
+        expect(finished).toBe(false)
+
+        accept()
+        await done
+        expect(drain.pending).toBe(0)
+      })
+    })
+
+    it('does not wait for a pipeline batch without waitUntil on a long-lived server', async () => {
+      for (const name of ['VERCEL', 'NETLIFY', 'AWS_LAMBDA_FUNCTION_NAME']) vi.stubEnv(name, '')
+      onTestFinished(() => vi.unstubAllEnvs())
+      await withFakeTimers(async () => {
+        const send = vi.fn().mockResolvedValue(undefined)
+        const drain = createDrainPipeline<DrainContext>({ batch: { size: 10, intervalMs: 5000 } })(send)
+        const { finish } = createMiddlewareLogger({ method: 'GET', path: '/api/test', drain })
+
+        await finish({ status: 200 })
+        expect(send).not.toHaveBeenCalled()
+        expect(drain.pending).toBe(1)
+        await drain.flush()
       })
     })
 
