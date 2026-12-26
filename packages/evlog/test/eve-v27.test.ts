@@ -1,8 +1,9 @@
-import { afterEach, beforeEach, describe, expect, expectTypeOf, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, expectTypeOf, it, onTestFinished, vi } from 'vitest'
 import type { HookContext, HookDefinition, HookEventMap, HookEventType, StreamEventHook } from 'eve/hooks'
 import type { InstrumentationModelStartedInput } from 'eve/instrumentation'
 import { initLogger } from '../src/logger'
-import type { WideEvent } from '../src/types'
+import { createDrainPipeline } from '../src/pipeline'
+import type { DrainContext, WideEvent } from '../src/types'
 import { defineEvlogHook, evlogRuntimeContext, resetEvlogEveForTests } from '../src/eve/index'
 // eve's own list of the v26 keys its hook resolver rejects; not a public export.
 import { removedEventKeyMessage } from '../node_modules/eve/dist/src/public/definitions/removed-event-keys.js'
@@ -115,6 +116,36 @@ describe('evlog/eve on v27 session events (eve 0.84 and later)', () => {
     })
   })
 
+  it('delivers the turn\'s batched event before turn.settled returns on a serverless runtime', async () => {
+    vi.stubEnv('VERCEL', '1')
+    onTestFinished(() => vi.unstubAllEnvs())
+    const send = vi.fn<(batch: DrainContext[]) => void>()
+    const drain = createDrainPipeline<DrainContext>({ batch: { size: 10, intervalMs: 60_000 } })(send)
+    onTestFinished(() => drain.flush())
+    const hook = defineEvlogHook({ drain })
+
+    await startTurn(hook)
+    await settleTurn(hook)
+
+    expect(send).toHaveBeenCalledOnce()
+    expect(defined(send.mock.calls[0], 'batch')[0].map(ctx => ctx.event.path)).toEqual([`/sessions/${SESSION_ID}/turns/${TURN_ID}`])
+  })
+
+  it('leaves the batch to its interval on a long-lived server', async () => {
+    vi.stubEnv('VERCEL', '')
+    onTestFinished(() => vi.unstubAllEnvs())
+    const send = vi.fn<(batch: DrainContext[]) => void>()
+    const drain = createDrainPipeline<DrainContext>({ batch: { size: 10, intervalMs: 60_000 } })(send)
+    const hook = defineEvlogHook({ drain })
+
+    await startTurn(hook)
+    await settleTurn(hook)
+
+    expect(send).not.toHaveBeenCalled()
+    await drain.flush()
+    expect(send).toHaveBeenCalledOnce()
+  })
+
   it('records the cost eve reports on usage.recorded', async () => {
     const { drain } = createPipelineSpies()
     const hook = defineEvlogHook({ drain })
@@ -138,6 +169,21 @@ describe('evlog/eve on v27 session events (eve 0.84 and later)', () => {
     const event = findEventViaDrain(drain, () => true)
     expect(event).toMatchObject({ level: 'error', status: 500 })
     expect(field(event, 'eve')?.failure).toEqual({ code: 'MODEL_ERROR', message: 'provider unavailable' })
+  })
+
+  it('emits a turn failed by a dynamic tool resolver as an error wide event with the failure', async () => {
+    const { drain } = createPipelineSpies()
+    const hook = defineEvlogHook({ drain })
+    const error = { code: 'REACTION_FAILED', message: 'memory store unavailable' }
+
+    await startTurn(hook)
+    await settleTurn(hook, 'failed', { error })
+
+    await waitForDrainCalls(drain)
+    const event = findEventViaDrain(drain, () => true)
+    expect(event).toMatchObject({ level: 'error', status: 500 })
+    expect(field(event, 'eve')?.failure).toEqual(error)
+    expect(event?.error).toMatchObject({ name: 'REACTION_FAILED', message: 'memory store unavailable' })
   })
 
   it('emits a cancelled turn as a non-error wide event', async () => {

@@ -1,59 +1,33 @@
 export default defineAppConfig({
-  navigation: {
-    sub: 'header',
-  },
-  github: {
-    rootDir: 'apps/docs',
-  },
   seo: {
-    titleTemplate: '%s - Evlog 中文文档',
-    title: 'Evlog 中文文档',
-    description: '适用于 TypeScript 的结构化日志库。简单日志、广泛事件和结构化错误，从快速的一行代码到全面的请求级事件。',
-    // Answers "what is this site?" as a linked JSON-LD graph on the landing.
-    // `sameAs` is the part that matters: it reconciles the site, the repository
-    // and the package as one entity rather than three unrelated sources.
-    schema: {
-      type: 'SoftwareApplication',
-      applicationCategory: 'DeveloperApplication',
-      operatingSystem: 'Node.js, Bun, Deno, Cloudflare Workers, all major browsers',
-      price: 0,
-      priceCurrency: 'USD',
-      sameAs: [
-        'https://github.com/evloghq/evlog',
-        'https://www.npmjs.com/package/evlog',
-        'https://x.com/hugorcd',
-      ],
-    },
+    siteName: 'Evlog 中文文档',
   },
-  assistant: {
-    icons: {
-      trigger: 'i-custom:ai'
+  // Docs sidebar: how to start, the path one event takes in the order evlog runs it, what is built on
+  // events, then what you look up. A group with one section lists that section's pages; a group with
+  // several lists one entry per section, with its pages nested under it while they are read. A catalogue
+  // section nests only the page being read: its own page links the rest.
+  github: {
+    owner: 'zhcndoc',
+    name: 'evlog',
+    url: 'https://github.com/zhcndoc/evlog',
+    branch: 'main',
+    contentDir: 'apps/docs/content',
+  },
+  sidebar: [
+    { sections: ['start'] },
+    {
+      sections: ['integrations', 'events', 'errors', 'drains'],
+      steps: ['integrations', 'events', 'errors', 'events/sampling', 'events/redaction', 'events/enrichers', 'drains'],
+      catalogs: ['integrations', 'drains'],
     },
-    faqQuestions: [
-      {
-        category: '开始使用',
-        items: [
-          'evlog 是什么？',
-          '如何安装 evlog？',
-          '如何使用 useLogger？',
-        ],
-      },
-      {
-        category: '核心功能',
-        items: [
-          '什么是广泛事件？',
-          '如何创建结构化错误？',
-          '如何使用 parseError？',
-        ],
-      },
-      {
-        category: '生产环境',
-        items: [
-          '如何配置采样？',
-          '如何将日志发送到 Axiom？',
-          '如何将日志发送到 PostHog？',
-        ],
-      },
+    { sections: ['audit', 'map', 'signals', 'skills', 'telemetry', 'extend'] },
+    { sections: ['cli', 'reference', 'compare'], links: { cli: [{ section: 'map', title: 'evlog map' }] } },
+  ],
+  footer: {
+    owner: 'Hugo Richard',
+    links: [
+      { icon: 'i-simple-icons-github', to: 'https://github.com/evloghq/evlog', target: '_blank', 'aria-label': 'GitHub' },
+      { icon: 'i-simple-icons-npm', to: 'https://www.npmjs.com/package/evlog', target: '_blank', 'aria-label': 'npm' },
     ],
   },
   ui: {
@@ -61,52 +35,58 @@ export default defineAppConfig({
       primary: 'blue',
       neutral: 'zinc',
     },
-    sidebar: {
-      slots: {
-        container: 'fixed inset-y-0 z-50 hidden h-svh w-(--sidebar-width) lg:flex',
+    modal: {
+      variants: {
+        overlay: { true: { overlay: 'bg-black/55' } },
+        transition: {
+          true: {
+            overlay: 'data-[state=open]:animate-[fade-in_120ms_cubic-bezier(0.23,1,0.32,1)] data-[state=closed]:animate-[fade-out_90ms_ease-out]',
+            content: 'data-[state=open]:animate-[d-modal-in_150ms_cubic-bezier(0.23,1,0.32,1)] data-[state=closed]:animate-[d-modal-out_100ms_ease-out]',
+          },
+        },
       },
     },
-    contentNavigation: {
+    contentSearch: {
       slots: {
-        // Docus hides the whole trailing slot to drop the group chevrons, which also
-        // hides a page's `navigation.badge`. Hide only the chevron instead.
-        linkTrailing: 'ms-auto inline-flex gap-1.5 items-center',
-        linkTrailingIcon: 'hidden',
+        modal: 'd-float divide-(--d-line) bg-(--d-menu) shadow-none ring-0 [--d-float-shadow:0_24px_60px_-16px_rgb(0_0_0/0.85)] will-change-transform',
+      },
+      variants: {
+        fullscreen: { false: { modal: 'sm:max-w-2xl' } },
+      },
+    },
+    commandPalette: {
+      slots: {
+        root: 'flex-1 divide-(--d-line)',
+        input: '[&_input]:h-12 [&_input]:text-[14px]',
+        content: 'flex-1',
+        empty: 'm-auto text-pretty text-[13px] text-dimmed',
+        footer: 'shrink-0 bg-(--d-raised)/60 p-0',
+        close: 'text-dimmed hover:bg-(--d-raised-strong) hover:text-highlighted',
+        label: 'font-normal text-dimmed',
+        item: 'before:transition-colors before:duration-100 data-highlighted:not-data-disabled:before:bg-(--d-raised-strong)',
+        itemLeadingIcon: 'text-dimmed transition-colors duration-100 group-data-highlighted:text-highlighted',
+        itemLabelSuffix: 'text-dimmed',
+      },
+      variants: {
+        virtualize: { false: { viewport: 'divide-y divide-(--d-line)' } },
+        size: {
+          md: {
+            label: 'px-2 pt-2 pb-1 text-[12px]/4',
+            item: 'items-center gap-2.5 px-2 py-1.5 text-[13.5px]/5',
+            itemLeadingIcon: 'size-4',
+          },
+        },
       },
     },
     prose: {
-      pre: {
+      codeGroup: {
         slots: {
-          // Scroll long lines instead of wrapping them: CLI output and check
-          // matrices are column-aligned, and a soft wrap destroys the alignment.
-          base: 'whitespace-pre wrap-normal',
+          list: 'border-(--d-line) bg-transparent px-2 py-1.5',
+          indicator: 'bg-white/[0.06] shadow-none inset-y-1.5',
+          trigger: 'font-mono text-[12.5px] px-2.5 py-1 text-dimmed data-[state=active]:text-highlighted hover:bg-transparent hover:text-highlighted',
+          triggerIcon: 'hidden',
         },
       },
     },
-    button: {
-      slots: {
-        base: 'active:translate-y-px transition-transform duration-300',
-      },
-    },
-    contentToc: {
-      defaultVariants: {
-        highlightVariant: 'circuit'
-      }
-    },
-    contentSurround: {
-      variants: {
-        direction: {
-          left: {
-            linkLeadingIcon: ['group-active:translate-x-0',],
-          },
-          right: {
-            linkLeadingIcon: ['group-active:translate-x-0',],
-          },
-        },
-      },
-    }
-  },
-  toc: {
-    title: '本页目录',
   },
 })

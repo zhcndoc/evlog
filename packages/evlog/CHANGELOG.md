@@ -1,5 +1,176 @@
 # evlog
 
+## 2.41.0
+
+### Minor Changes
+
+- [#1350](https://github.com/evloghq/evlog/pull/1350) [`e7d33bd`](https://github.com/evloghq/evlog/commit/e7d33bd312171f88932c350d9ebc7112fc1089ab) Thanks [@HugoRCD](https://github.com/HugoRCD)! - Adds dynamic logger resolution to `evlog/ai`, cleans up Next.js Server Action events, and addresses follow-up fixes from PR [#1348](https://github.com/evloghq/evlog/issues/1348):
+
+  - `createAILogger`, `createAIMiddleware`, and `createEvlogIntegration` now accept a resolver function (`() => RequestLogger | undefined`) in addition to a fixed `RequestLogger`. Module-level singleton models and agents can pass `() => useLogger()` and each concurrent request receives an isolated AI accumulator keyed by its active logger.
+  - `evlog/next` `withEvlog(handler, { operation, source })` now emits clean Server Action wide events (`source: 'server-action'`, optional `operation` inferred from the handler name or option) without phantom HTTP `method: 'UNKNOWN'`, `path: '/'`, or `status: 200` fields.
+  - Preserves `set.status` overrides in `evlog/elysia` when a handler returns a status-200 `Response`, raises peer dependency minimums to verified compatible versions (`@tanstack/start-client-core` from `^1.120.0` to `^1.170.39`, `nitropack` from `^2.10.0` to `^2.13.6`, and `react-router` from `>=7.0.0` to `>=7.9.0`; consumers on older versions should upgrade those dependencies or remain on the previous evlog release), and tightens the `evlog agents` block for Workers and `evlog doctor`.
+
+- [#1383](https://github.com/evloghq/evlog/pull/1383) [`87899d0`](https://github.com/evloghq/evlog/commit/87899d03932b117dfa634b1174d816e16334c0c6) Thanks [@HugoRCD](https://github.com/HugoRCD)! - `include` and `exclude` now add up across config layers instead of being replaced, like `redact.paths`, `redact.patterns` and `sampling.keep`. A Nitro or Nuxt module that passes `exclude: ['/health']` to evlog keeps the routes `evlog.config.ts` already excludes, and a config that extends a preset keeps the preset's routes. A config that relied on its `include` list replacing the preset's now logs the routes of both. `evlog config` credits each route to the file that adds it.
+
+- [#1384](https://github.com/evloghq/evlog/pull/1384) [`cd54a00`](https://github.com/evloghq/evlog/commit/cd54a0037f0f31b24d89e64f9677e81a363edaa2) Thanks [@HugoRCD](https://github.com/HugoRCD)! - In development, the pretty output now puts an error record on the terminal tab with the Program Status Protocol (OSC 7501) when an event is at `error` or `fatal` level or has a `5xx` status: `3 errors, last: POST /api/checkout 402 PAYMENT_DECLINED: Card declined`. A terminal that reads the protocol shows it while another tab has focus, and one that does not ignores it. The record is only written when stdout is a terminal, and never under `CI`, `TERM=dumb`, or Vitest.
+
+  `evlog/toolkit` exports what writes it, for an integration that reports to the tab too: `encodeProgramStatus`, `programStatusEnabled`, `errorStatus` and `isErrorWideEvent`.
+
+- [#1352](https://github.com/evloghq/evlog/pull/1352) [`fcd9809`](https://github.com/evloghq/evlog/commit/fcd98090383c69792091db3e0522f6ab879edc01) Thanks [@HugoRCD](https://github.com/HugoRCD)! - Exports `getLogger()` across all ALS-backed framework integrations, elevates returned 5xx wide events to `level: 'error'`, and hardens streaming response detection:
+
+  - `evlog/next` (both the barrel and `createEvlog()`), `evlog/hono`, `evlog/express`, `evlog/fastify`, `evlog/elysia`, `evlog/nestjs`, `evlog/sveltekit`, `evlog/react-router`, and `evlog/orpc` now export `getLogger()`, matching Nitro/Nuxt's non-throwing `getLogger(event)` convention and avoiding React `rules-of-hooks` warnings in plain helpers.
+  - Returned HTTP `5xx` responses (status >= 500) now automatically emit at `level: 'error'` across all HTTP framework integrations and Nitro v2/v3 plugins unless the handler explicitly called `log.setLevel()`. Because `error` events survive `log.discard()`, returned `5xx` responses are now retained even when `log.discard()` was called (unless downgraded with `log.setLevel()`). Returned `4xx` responses remain at `info` unless an error or warning was recorded.
+  - `shouldDeferEmitForResponse()` no longer wraps responses solely because of `transfer-encoding: chunked` (such as proxied or SPA HTML responses) or when `content-encoding` is set, and `bindStreamingResponseLifecycle()` strips the hop-by-hop `transfer-encoding` header from the wrapped response.
+
+- [#1312](https://github.com/evloghq/evlog/pull/1312) [`d71a5f9`](https://github.com/evloghq/evlog/commit/d71a5f9302002687df199bba75944e80fb958c71) Thanks [@HugoRCD](https://github.com/HugoRCD)! - Adds the `evlog/polylane` drain adapter (`createPolylaneDrain`, `sendToPolylane`, `sendBatchToPolylane`, `toPolylaneEvent`, `resolvePolylaneUrl`) to send wide events to Polylane Telemetry (`https://events.polylane.com/v1/<dataset>`). Set `POLYLANE_TELEMETRY_TOKEN` (and optionally `POLYLANE_DATASET`, `POLYLANE_SERVICE`, or `POLYLANE_ENDPOINT`) to start draining.
+
+  The adapter converts `duration` to numeric milliseconds, mirrors `status` to `statusCode`, and synthesizes a headline `message` when none is set while keeping `requestId`, `traceId`, `spanId`, structured errors, and all wide-event attributes intact.
+
+  `evlog init` also adds `polylane` as a production destination (`--prod-drain polylane`).
+
+- [#1305](https://github.com/evloghq/evlog/pull/1305) [`46357d1`](https://github.com/evloghq/evlog/commit/46357d1c359ac50b0773d6155f6b35037174c640) Thanks [@valuin](https://github.com/valuin)! - Sentry issues opened with `issues: true` now carry the wide event's fields in an `evlog` context: the error's `data`, `why`, `fix` and `cause`, and the request, user and business fields you set. Before, an issue showed only the error's name and message, and the rest was on the log. Fields the issue already carries elsewhere (timestamp, level, service, environment, version, trace and span ids, and `error.stack`) are left out, and `type` shows as `eventType`, or as `evlogType` when the event already has an `eventType` field (`_evlogType` when it has both, and so on). An `error` with its own `toJSON` shows what that method returns, as in the log.
+
+- [#1392](https://github.com/evloghq/evlog/pull/1392) [`2d29668`](https://github.com/evloghq/evlog/commit/2d2966887047a57863ef34c10a7680cdd314a93e) Thanks [@HugoRCD](https://github.com/HugoRCD)! - The Sentry drain can now send numeric wide-event fields as Sentry metrics with the new `metrics` option. `metrics: true` sends `durationMs`, and a list such as `['durationMs', 'cart.items']` sends the fields you name, each as a `distribution` in a `trace_metric` envelope after the logs. Fields whose name ends in `Ms` get the `millisecond` unit. The option is off by default because Sentry bills metrics separately, and metric failures never fail the batch.
+
+- [#1396](https://github.com/evloghq/evlog/pull/1396) [`c497e56`](https://github.com/evloghq/evlog/commit/c497e5640cd45c0ce89cc7d3aca3875c1b225ee9) Thanks [@HugoRCD](https://github.com/HugoRCD)! - The Sentry drain now warns once per process, in development, when `issues` or `metrics` is unset: both default to `true` in evlog 3, and `metrics: true` sends `durationMs` only. Set them explicitly to silence it: `createSentryDrain({ issues: false, metrics: false })` keeps today's output. `metrics` now also accepts `false`. See [the migration guide](https://www.evlog.dev/reference/migrate-v3#sentry-issues-and-metrics-on-by-default).
+
+- [#1399](https://github.com/evloghq/evlog/pull/1399) [`36be02a`](https://github.com/evloghq/evlog/commit/36be02a225c0d92140cd42bd3936a0079b8fa7b6) Thanks [@HugoRCD](https://github.com/HugoRCD)! - `evlog/sveltekit`: `evlog()` and `createEvlogHooks()` take a `respond` option. With `respond: false`, an `EvlogError` is still recorded on the wide event with its own status, but Kit builds the response, so the message your own `handleError` returns reaches the client and a page navigation gets the error page instead of JSON. The default, `true`, keeps answering an `EvlogError` with structured JSON and the error's status.
+
+- [#1360](https://github.com/evloghq/evlog/pull/1360) [`c1edad2`](https://github.com/evloghq/evlog/commit/c1edad2344eb40a7937c3297b86dd93d32350fef) Thanks [@HugoRCD](https://github.com/HugoRCD)! - Exports the remaining internal building blocks so external framework integrations and drain adapters have full parity with built-in ones:
+
+  - `evlog/toolkit` now exports `flushPendingDrains`, `bindNodeResponseLifecycle`, `chunkSerialized`, `utf8ByteLength`, `toTraceContextId`, `TRACE_ID_PATTERN`, and `SPAN_ID_PATTERN`.
+  - `evlog/toolkit/storage` now exports `createSharedEnterWithStorage`, `bindAsyncLocalStorage`, `clearAsyncLocalStorage`, `patchAsyncLocalStorageEnterWith`, `supportsAsyncLocalStorageEnterWith`, and the `AsyncLocalStorageLike` type for split-hook frameworks that bind with `enterWith()`.
+  - `finish({ error })` in `createMiddlewareLogger()` now accepts `unknown` and records falsy thrown values (`0`, `''`, `null`, `false`, `undefined`) as errors while keeping structured fields on thrown objects.
+  - `compactStackForStorage()` and `parseStackFrames()` now ignore non-string `stack` values instead of throwing a `TypeError` in development mode.
+
+### Patch Changes
+
+- [#1348](https://github.com/evloghq/evlog/pull/1348) [`0c37dde`](https://github.com/evloghq/evlog/commit/0c37dde2186ceaea23b02c9d49b04112858fe48e) Thanks [@HugoRCD](https://github.com/HugoRCD)! - Fixes five real-world adoption rough edges and expands the agent guidance generated by `evlog agents`:
+
+  - HTTP drains (`httpPost`) now default to `redirect: 'error'` so authorization headers are never forwarded across redirects (override via `redirect` on `HttpPostOptions`).
+  - `evlog/next` `withEvlog()` now binds `noopLogger` and keeps structured `EvlogError` JSON serialization when `enabled: false`, so calling `useLogger()` never throws when logging is disabled.
+  - `EvlogError#toString()` now checks `NO_COLOR`, `FORCE_COLOR`, and `process.stderr.isTTY` instead of emitting ANSI escape codes unconditionally on the server.
+  - `evlog/elysia` now reads `responseValue.status` when a handler returns a `Response` object directly instead of falling back to `200`.
+  - Widened optional `peerDependencies` floors (`next`, `react`, `@nuxt/kit`, `effect`, `hono`, `express`, `fastify`, `elysia`, `ai`, and others) so projects on recent minor releases do not get peer warnings or forced upgrades.
+  - Updated the `evlog agents` `AGENTS.md` block to cover `log.fork()` for deferred work, `silent: true` vs `enabled: false` in tests, `audit.target.id` hygiene, and invoking the project-installed `evlog` binary.
+
+- [#1382](https://github.com/evloghq/evlog/pull/1382) [`b8555eb`](https://github.com/evloghq/evlog/commit/b8555eb80dffe60a12476aae9504c7671c359f33) Thanks [@HugoRCD](https://github.com/HugoRCD)! - The `creditCard` redaction built-in no longer masks 16-digit numbers that fail the Luhn checksum, such as order numbers, timestamps and ids. It also leaves trace-correlation fields (`traceId`, `spanId`, `parentSpanId`, `trace_id`, `span_id`, `parent_span_id`, `traceparent`) alone when their value has a trace-id format, so an OpenTelemetry span id made only of digits (about 1 in 1,844) is no longer masked to `****5899`. Explicit `paths` and custom `patterns` still apply to those fields.
+
+- [#1397](https://github.com/evloghq/evlog/pull/1397) [`caaac21`](https://github.com/evloghq/evlog/commit/caaac219e813074cb1741397d29b164b299949ef) Thanks [@HugoRCD](https://github.com/HugoRCD)! - The Datadog drain now detects `git.repository_url` on GitHub Actions (`GITHUB_SERVER_URL` + `GITHUB_REPOSITORY`) and Vercel (`VERCEL_GIT_PROVIDER` + `VERCEL_GIT_REPO_OWNER` + `VERCEL_GIT_REPO_SLUG`), so Datadog's source code integration works without configuration there. The `repositoryUrl` option and `DD_GIT_REPOSITORY_URL` still take precedence.
+
+- [#1395](https://github.com/evloghq/evlog/pull/1395) [`3cd26a5`](https://github.com/evloghq/evlog/commit/3cd26a5e0a1af4136c4113fd428949eef5f0c0a6) Thanks [@HugoRCD](https://github.com/HugoRCD)! - The Datadog drain no longer sends client errors to Error Tracking. A thrown 404, 401 or validation 400 at `error` level keeps its error status and its `evlog.error`, but no longer gets the root `error.*` attributes, so it no longer opens an Error Tracking issue. The drain also tags logs with `git.commit.sha` (from the event's `commitHash`, or the new `commitSha` option / `DD_GIT_COMMIT_SHA`) and `git.repository_url` (new `repositoryUrl` option / `DD_GIT_REPOSITORY_URL`), so Datadog's source code integration can show code snippets in Error Tracking.
+
+- [#1390](https://github.com/evloghq/evlog/pull/1390) [`43a3425`](https://github.com/evloghq/evlog/commit/43a34257679bb1dbc2e1f9615e0d978f5eca1750) Thanks [@HugoRCD](https://github.com/HugoRCD)! - The Datadog drain now sets the root `error.kind`, `error.message` and `error.stack` attributes on `error` and `fatal` events, from the wide event's `error.name`, `error.message` and `error.stack`. Datadog's Error Tracking for Logs only reads these root attributes, so error logs from evlog now show up there. The nested `evlog.error` copy is unchanged, and logs at other levels get no root `error`. `resolveDatadogError(event)` is exported from `evlog/datadog` for custom drains.
+
+- [#1385](https://github.com/evloghq/evlog/pull/1385) [`219ca50`](https://github.com/evloghq/evlog/commit/219ca501ab5056e9aeabc4e0d5c4a1643954b0cf) Thanks [@HugoRCD](https://github.com/HugoRCD)! - `evlog/elysia` supports Elysia 2. The plugin passes hook scopes the way the installed major expects, so Elysia 2 no longer prints the `{ as: scope }` deprecation warning, and `log` stays typed in route handlers on both majors. The `elysia` peer range now accepts Elysia 2 prereleases, so installing next to `elysia@2.0.0-rc.x` no longer fails with a peer conflict.
+
+- [#1402](https://github.com/evloghq/evlog/pull/1402) [`076348b`](https://github.com/evloghq/evlog/commit/076348bbf865a4e793456080a1bb2e8ccdb31bcc) Thanks [@HugoRCD](https://github.com/HugoRCD)! - `evlog/eve` now sends a turn's wide event before the turn moves on when the agent runs on a serverless platform (Vercel, Netlify, AWS Lambda, Cloudflare Workers). Before, a batched drain held the event for `batch.intervalMs` with nothing keeping the function alive, so a frozen or recycled instance could lose it, and evlog warned that events waited longer than `batch.intervalMs`. Session events sent on `session.ended` get the same delivery. Long-running servers keep batching on the drain's own interval.
+
+- [#1381](https://github.com/evloghq/evlog/pull/1381) [`569bf0b`](https://github.com/evloghq/evlog/commit/569bf0b12560b0afd3ef054706896c5196dac83c) Thanks [@HugoRCD](https://github.com/HugoRCD)! - Keep fs drain files under `maxSizePerFile`. The size check ran before the append, so a file could overshoot the limit by up to one batch. The drain now rotates to the next suffixed file when the batch would push the current file past the limit. Only a single batch larger than the limit, written to an empty file, still exceeds it.
+
+- [#1353](https://github.com/evloghq/evlog/pull/1353) [`29bd4fe`](https://github.com/evloghq/evlog/commit/29bd4fea331ce01a281afe74931f42cc4996611d) Thanks [@HugoRCD](https://github.com/HugoRCD)! - - Restores `include`/`exclude` filtering (preserving `log.audit()` on filtered handlers), `routes` service overrides (`getServiceForPath`), and plugin `onRequestStart`/`onRequestFinish` lifecycle hooks for `evlog/next` handlers called without a `Request`.
+  - Clarifies in `evlog agents` guidance that standalone Cloudflare Workers deferred loggers must record errors with `log.error(error)` and call `log.emit()` in `finally`.
+
+- [#1414](https://github.com/evloghq/evlog/pull/1414) [`bb868c4`](https://github.com/evloghq/evlog/commit/bb868c4661f145cf17c14f278032f020b0522504) Thanks [@HugoRCD](https://github.com/HugoRCD)! - The Nuxt module no longer imports `nitropack/runtime` or h3 v1 on Nitro v3. On Nuxt 5 it registers Nitro v3 versions of its client ingest route, stream discovery route and browser-config plugin, so apps no longer need `nitroLegacy: true` for evlog.
+
+- [#1375](https://github.com/evloghq/evlog/pull/1375) [`33488a2`](https://github.com/evloghq/evlog/commit/33488a2a3a629aaaac105dcf79568fe3673c0459) Thanks [@onmax](https://github.com/onmax)! - Nuxt 5 apps can install evlog without peer warnings for `@nuxt/kit` or `ofetch`. Only evlog's build needs the `FetchError` type from `ofetch`.
+
+- [#1340](https://github.com/evloghq/evlog/pull/1340) [`4b2cedf`](https://github.com/evloghq/evlog/commit/4b2cedfdc58433fea05ee01deca2a3751b64a820) Thanks [@HugoRCD](https://github.com/HugoRCD)! - The `evlog` command now fetches the `@evlog/cli` version released with your `evlog` version when the CLI is not installed, instead of whatever is latest. The fetch runs outside your lockfile, so a new CLI release no longer reaches projects pinned to an older `evlog`.
+
+- [#1413](https://github.com/evloghq/evlog/pull/1413) [`b07eab5`](https://github.com/evloghq/evlog/commit/b07eab56785661bbc499279437293d1fbe53ec1e) Thanks [@HugoRCD](https://github.com/HugoRCD)! - Redaction now reaches `Map` and `Set` values. A string `Map` key is matched by `paths` and the `secrets` built-in like an object key, and the value patterns run on `Map` and `Set` values. A secret key written into an error's `message` or `stack`, such as `password=hunter2` or `"token": "abc"`, has its value replaced too, on the error and on every `cause`.
+
+- [#1412](https://github.com/evloghq/evlog/pull/1412) [`78471e3`](https://github.com/evloghq/evlog/commit/78471e303e5f06b65705f7e4e7f37d38533053d3) Thanks [@HugoRCD](https://github.com/HugoRCD)! - The `secrets` built-in now redacts URL parameters inside string values: `?access_token=`, `&password=` and `#token=` keep their name and have their value replaced, so a logged request URL or callback URL no longer carries the token in its query string or fragment.
+
+- [#1391](https://github.com/evloghq/evlog/pull/1391) [`f425e88`](https://github.com/evloghq/evlog/commit/f425e889d7a87e99cfba0908f545bc220179a920) Thanks [@HugoRCD](https://github.com/HugoRCD)! - Sentry error events sent with `issues: true` now carry `mechanism: { type: 'generic', handled: true }` on the exception, the default the Sentry SDK sets for `captureException`. Issues from evlog now show as handled in Sentry instead of having no handled flag. Grouping does not change.
+
+## 2.40.1
+
+### Patch Changes
+
+- [#1298](https://github.com/evloghq/evlog/pull/1298) [`e309a3c`](https://github.com/evloghq/evlog/commit/e309a3cba6d9f9555c9c340414a2f7132e555f5c) Thanks [@JustYannicc](https://github.com/JustYannicc)! - The pretty console output now names an error that has no message. An error with an empty `message`, such as a tagged error that carries only its `name`, printed `Unknown error`; it now prints the error's `name`. The wide event itself is unchanged.
+
+## 2.40.0
+
+### Minor Changes
+
+- [#1308](https://github.com/evloghq/evlog/pull/1308) [`ce717f7`](https://github.com/evloghq/evlog/commit/ce717f7263437ecb33747fb4539d28a54710a5b9) Thanks [@HugoRCD](https://github.com/HugoRCD)! - `createAuthMiddleware` and `createAuthIdentifier` from `evlog/better-auth` now accept a function that returns the Better Auth instance, or a promise of it, for apps that create Better Auth lazily. The function is called on the first request that needs a session and its result is reused; if it rejects, the next request calls it again.
+
+  ```ts
+  // server/middleware/auth-identify.ts, where useAuth() returns Promise<Auth>
+  const identify = createAuthMiddleware(useAuth, { include: ["/api/**"] });
+
+  export default defineEventHandler(async (event) => {
+    if (!event.context.log) return;
+    await identify(event.context.log, event.headers, event.path);
+  });
+  ```
+
+  `createAuthIdentifier` also accepts an H3 v1 `H3Event` without a cast. Its event `context` was typed `{ log?: RequestLogger }`, so a `H3EventContext` without evlog's augmentation failed with TS2345 ("has no properties in common").
+
+- [#1306](https://github.com/evloghq/evlog/pull/1306) [`b7f3e28`](https://github.com/evloghq/evlog/commit/b7f3e28245e8e490b2e14f51652b977a67a7f660) Thanks [@HugoRCD](https://github.com/HugoRCD)! - Adds privacy-first identification, performance fast-paths, Better Auth plugin awareness, and Nitro v3 support to `evlog/better-auth`.
+
+  - `minimal: true` emits only `userId` (omitting `user` and `session`), rejects email-shaped user IDs, and skips Better Auth anonymous users (`user.isAnonymous === true`). Use `skipAnonymous` on its own to skip anonymous sessions while keeping full user fields.
+  - `skipWithoutCredentials` skips `auth.api.getSession()` when a request has no `cookie` or `authorization` header (or pass custom header names such as `['cookie', 'x-api-key']`).
+  - `skipIfIdentified` (default `true`) skips session resolution when `userId` is already set on the logger by another auth layer.
+  - `identifyUser` and `createAuthMiddleware` surface `session.impersonatedBy` (admin plugin, also written to `auth.impersonatedBy` in minimal mode), `session.activeOrganizationId`, and `session.activeTeamId` (organization plugin), and infer exact session types from your `auth` instance in `extend` and `onIdentify`.
+  - Fixes `exclude`/`include` route matching on paths with query strings or full URLs, and adds Nitro v3 (`HTTPEvent`) support to `createAuthIdentifier`.
+
+### Patch Changes
+
+- [#1294](https://github.com/evloghq/evlog/pull/1294) [`11890d1`](https://github.com/evloghq/evlog/commit/11890d17cdeb0e70ee2a5c21c0f1fe2a6c59d1d6) Thanks [@HugoRCD](https://github.com/HugoRCD)! - The Datadog drain now keeps each log under Datadog's 1 MB per-log limit. Above that limit Datadog truncates or drops the log and still answers `2xx`, so a large wide event could disappear without an error. A log above 1 MB is now sent without its largest wide-event fields, which are named in `evlogDroppedFields` on the log, and the drain warns in the console.
+
+- [#1253](https://github.com/evloghq/evlog/pull/1253) [`d8891df`](https://github.com/evloghq/evlog/commit/d8891dff2d52a2834d154b03e690475177348e1d) Thanks [@evlogai](https://github.com/apps/evlogai)! - The Datadog drain now writes `dd.span_id` as the decimal 64-bit value of a W3C span id, the form Datadog correlates logs on. Before, the 16-character hex span id was sent as is, so a log carrying a span id did not link to its trace. `dd.trace_id` is unchanged.
+
+- [#1260](https://github.com/evloghq/evlog/pull/1260) [`0f6c4cc`](https://github.com/evloghq/evlog/commit/0f6c4cc6eb0bda0fc6162592462680aaae38949e) Thanks [@HugoRCD](https://github.com/HugoRCD)! - HTTP drains no longer put the backend's response body in a delivery error. Some backends echo the credential they rejected, such as the OpenTelemetry Collector's `bearertokenauth` answering a wrong token with `401 ... Bearer <token>`, so the token was printed with the `[evlog/<name>] Failed to send events` error. Errors now read `OTLP API error: 401 Unauthorized`, with the status and status text only. To read the body while debugging, set `EVLOG_DRAIN_ERROR_BODY=1` in `process.env` (runtimes without `process`, such as browsers, always leave it out): every HTTP drain then appends its first 200 characters to the error, as before.
+
+- [#1296](https://github.com/evloghq/evlog/pull/1296) [`19dc172`](https://github.com/evloghq/evlog/commit/19dc172aa219c5fdcab43cb39437e449ebdeeec3) Thanks [@HugoRCD](https://github.com/HugoRCD)! - The geo enricher no longer reads `x-vercel-ip-country-region-code` into `geo.regionCode`. Vercel does not document that header. On Vercel, `geo.region` already holds the region code: the documented `x-vercel-ip-country-region` header is the region part of the ISO 3166-2 code, such as `CA`. `geo.regionCode` is now set only from a `cf-region-code` header your own middleware adds.
+
+- [#1309](https://github.com/evloghq/evlog/pull/1309) [`4be86db`](https://github.com/evloghq/evlog/commit/4be86dbd857c3f274f5a42c06810c535834e8fe0) Thanks [@HugoRCD](https://github.com/HugoRCD)! - The Nitro plugins (Nitro v2 and v3) now set `event.context.log` (`event.req.context.log` on Nitro v3) before the `request` hook of any plugin in your `plugins/` directory runs. Before, evlog registered its `request` hook only after loading its config, and Nitro does not wait for plugins, so a hook such as `nitroApp.hooks.hook('request', createAuthIdentifier(auth))` ran first, found no logger, and did nothing. The Nitro modules from `evlog/nitro` and `evlog/nitro/v3` also place evlog's plugin before the plugins Nitro scans from `plugins/`; Nuxt already did. A request that arrives while the config is still loading waits for it instead of getting no logger.
+
+- [#1254](https://github.com/evloghq/evlog/pull/1254) [`c59bf00`](https://github.com/evloghq/evlog/commit/c59bf003954395f904ee392b6a2cf8d05231c268) Thanks [@evlogai](https://github.com/apps/evlogai)! - In `mode: 'events'`, the PostHog drain now sends the session id as the `$session_id` property, so the event links to its session replay. The `sessionId` property is still sent as before.
+
+- [#1291](https://github.com/evloghq/evlog/pull/1291) [`b2e5f85`](https://github.com/evloghq/evlog/commit/b2e5f852b902a4aa786e0a01664d65d33c627505) Thanks [@HugoRCD](https://github.com/HugoRCD)! - The Sentry drain now flattens nested wide event fields into dotted log attributes, so `log.set({ cart: { items: 3, coupon: { code: 'WINTER' } } })` reaches Sentry as `cart.items` and `cart.coupon.code`, each searchable and groupable in Explore > Logs. Before, a nested object was sent as one JSON string attribute (`cart`), which Sentry can only match as text. Saved searches or dashboards that filtered on the JSON string need to move to the dotted attribute. Arrays are still sent as JSON strings.
+
+- [#1302](https://github.com/evloghq/evlog/pull/1302) [`a80df49`](https://github.com/evloghq/evlog/commit/a80df49b44e711f3249a1219900aa9ec3c56d9b4) Thanks [@ewwhardik](https://github.com/ewwhardik)! - Widens the optional `h3` peer range to `^1.15.11 || ^2.0.0` so installs resolving `h3` v2 alongside `evlog` no longer report an unmet peer warning.
+
+## 2.39.0
+
+### Minor Changes
+
+- [#1256](https://github.com/evloghq/evlog/pull/1256) [`65eff4d`](https://github.com/evloghq/evlog/commit/65eff4d8502eb7e0a6a81606f0e5e4f0b2a9c6e4) Thanks [@HugoRCD](https://github.com/HugoRCD)! - Error catalogs carry what a library needs to define its errors with evlog. An entry takes `data`, sent to the client like `createError({ data })`, and `meta`, kept on the definition for the code that throws or translates the error and never logged or sent. `defineErrorCatalog(prefix, map, { link })` sets the link of every entry that has none. `factory.is(error)` and `catalog.is(error)` narrow a caught error to the entries that built it, with `error.definition` pointing at its factory. `EvlogError#payload` returns the `data` an error was built with, and `formatError(error)` renders status, code, message, why, fix and link as plain text for a model. A templated `message` with a parameter named `data` still receives it, and that value is now also sent to the client as the error's payload.
+
+  Every catalog and `defineError` factory now registers itself when its module is evaluated, shared by every installed copy of evlog, including one on another major. `findErrorDefinition(code)` returns the factory for a code, `listErrorDefinitions()` returns all of them, and `toErrorReference()` turns them into plain objects for a docs page or an `errors.json`. In development, evlog warns when two catalogs with different keys use the same prefix.
+
+## 2.38.1
+
+### Patch Changes
+
+- [#1249](https://github.com/evloghq/evlog/pull/1249) [`c824a84`](https://github.com/evloghq/evlog/commit/c824a8409efba097c3502875a941ce82b023ed96) Thanks [@HugoRCD](https://github.com/HugoRCD)! - A route glob ending in `/**` now also matches its base path: `/mcp/**` matches `/mcp` and `/mcp/` as well as every path below them, and still not `/mcpx`. This applies to `routes`, `include`, `exclude`, `sampling.keep` path conditions and the Better Auth `include`/`exclude`. A request to `/mcp` under `routes: { '/mcp/**': { service: 'mcp' } }` now gets the `mcp` service instead of the default, and an `exclude` such as `/api/_content/**` now skips `/api/_content` too.
+
+## 2.38.0
+
+### Minor Changes
+
+- [#1242](https://github.com/evloghq/evlog/pull/1242) [`250bb0c`](https://github.com/evloghq/evlog/commit/250bb0cb784f8385319f6186cad7d70e59311adc) Thanks [@HugoRCD](https://github.com/HugoRCD)! - Adds `getLogger(event)`, which returns the request logger attached to a Nitro, Nuxt or h3 event, or `undefined` when evlog is not installed, where `useLogger(event)` throws. Import it from `evlog`, `evlog/nitro` or `evlog/nitro/v3`. Libraries use it to enrich the request's wide event when one exists and fall back to their own logger otherwise.
+
+- [#1242](https://github.com/evloghq/evlog/pull/1242) [`250bb0c`](https://github.com/evloghq/evlog/commit/250bb0cb784f8385319f6186cad7d70e59311adc) Thanks [@HugoRCD](https://github.com/HugoRCD)! - With `semanticConventions: true`, the OTLP adapter also emits the MCP attributes from the OpenTelemetry GenAI conventions when the wide event carries them as nested fields: `mcp.method.name`, `mcp.session.id`, `mcp.protocol.version`, `mcp.resource.uri`, `gen_ai.operation.name`, `gen_ai.tool.name`, `gen_ai.prompt.name`, `jsonrpc.request.id`, `rpc.status_code` and `error.type`. A field set as `{ mcp: { method: { name: 'tools/call' } } }` now reaches the `'json'` record shape as `mcp.method.name` too.
+
+- [#1242](https://github.com/evloghq/evlog/pull/1242) [`250bb0c`](https://github.com/evloghq/evlog/commit/250bb0cb784f8385319f6186cad7d70e59311adc) Thanks [@HugoRCD](https://github.com/HugoRCD)! - `evlog/toolkit` now exports `getRedactConfig()`, the redaction policy `initLogger()` resolved, together with `redactEvent()` and `resolveRedactConfig()`. An integration that captures values before setting them, such as a tool's arguments it truncates, redacts them with the app's rules. `getRedactConfig()` returns only the global policy, and `undefined` when `initLogger()` has redaction off. A `redact` option given to one middleware, such as Hono's `evlog({ redact })`, is not included. Guard it: `const config = getRedactConfig()`, then `config ? redactEvent(fields, config) : fields`.
+
+## 2.37.2
+
+### Patch Changes
+
+- [#1224](https://github.com/evloghq/evlog/pull/1224) [`a4380ca`](https://github.com/evloghq/evlog/commit/a4380ca42211de6aa14916c0422b9d70fdab2001) Thanks [@HugoRCD](https://github.com/HugoRCD)! - `log.audit()` and `log.audit.deny()` on a route left out by `include` or `exclude` now reach your drains. The filters only skip the request event: with the framework middleware each audit call drains as its own event with the request's method, path and `requestId`, and on Nuxt and Nitro the request event is emitted because it carries an audit. Before, these audits were dropped, and on most frameworks `useLogger()` threw on a filtered route.
+
+- [#1240](https://github.com/evloghq/evlog/pull/1240) [`31a2e9a`](https://github.com/evloghq/evlog/commit/31a2e9ab08c8e42e04195fed42ffda723a5152ad) Thanks [@evlogai](https://github.com/apps/evlogai)! - Fixes a type error in the Nitro v3 plugin's streamed-response path, where the response hook's event was typed as `HTTPEvent` instead of h3's `H3Event`. No runtime change: a streamed response still emits once, when its body ends.
+
+- [#1224](https://github.com/evloghq/evlog/pull/1224) [`a4380ca`](https://github.com/evloghq/evlog/commit/a4380ca42211de6aa14916c0422b9d70fdab2001) Thanks [@HugoRCD](https://github.com/HugoRCD)! - On Vercel, Nuxt and Nitro 2 apps now keep the function alive with Vercel's `waitUntil` while request events drain after the response. The Nitro 2 Vercel preset passes no `waitUntil` of its own, so a drain could be cut off when the function froze.
+
+- [#1241](https://github.com/evloghq/evlog/pull/1241) [`73497ac`](https://github.com/evloghq/evlog/commit/73497ac874e296d5c5c13ca97850eabd5304ee7e) Thanks [@HugoRCD](https://github.com/HugoRCD)! - `useLogger(event)` now accepts the event a Nuxt `nuxt/server` handler (`defineHandler`) receives. It only reads `event.context`, but its type asked for an h3 event's `method` and `path`, so those handlers had to cast.
+
+- [#1238](https://github.com/evloghq/evlog/pull/1238) [`9d60084`](https://github.com/evloghq/evlog/commit/9d60084c079a36243a61a82abb8cc336996f1936) Thanks [@mastermakrela](https://github.com/mastermakrela)! - `evlog/sveltekit` now logs a `redirect()` or 4xx `error()` thrown by a hook after `evlog()` with its own status (303, 403, ...) and no error, instead of as a 500 with `[object Object]`, and still rethrows it for SvelteKit to build the response.
+
 ## 2.37.1
 
 ### Patch Changes

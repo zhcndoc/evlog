@@ -1,0 +1,66 @@
+<script setup lang="ts">
+const open = useShortcutsModal()
+const focus = useFocusReading()
+
+const groups = computed(() => {
+  const byGroup = new Map<string, Array<{ keys: readonly string[], label: string }>>()
+  for (const item of KEYBOARD_SHORTCUTS) {
+    const list = byGroup.get(item.group) ?? []
+    list.push({ keys: item.keys, label: item.label })
+    byGroup.set(item.group, list)
+  }
+  return [...byGroup.entries()].map(([name, items]) => ({ name, items }))
+})
+</script>
+
+<template>
+  <UModal
+    v-model:open="open"
+    title="键盘快捷键"
+    description="使用键盘浏览指南、跳转章节和切换阅读模式。"
+    :ui="{
+      content: 'd-float inset-0 m-auto h-fit translate-none w-[min(26rem,calc(100vw-2rem))] bg-(--d-menu) shadow-none ring-0 divide-y divide-(--d-line)',
+      header: 'flex items-center justify-between px-4 py-3',
+      title: 'text-[14px] font-medium text-highlighted',
+      description: 'sr-only',
+      body: 'p-4',
+      footer: 'flex items-center justify-between px-4 py-2.5 text-[12px] text-dimmed',
+    }"
+  >
+    <template #body>
+      <div class="flex flex-col gap-5">
+        <div v-for="group in groups" :key="group.name">
+          <p class="mb-2 text-[12px] font-medium text-dimmed">
+            {{ group.name }}
+          </p>
+          <ul class="divide-y divide-(--d-line)">
+            <li
+              v-for="item in group.items"
+              :key="item.label"
+              class="flex items-center justify-between gap-4 py-2 text-[13px] text-default"
+            >
+              <span>{{ item.label }}</span>
+              <span class="flex shrink-0 items-center gap-1">
+                <kbd
+                  v-for="key in item.keys"
+                  :key
+                  class="grid h-5 min-w-5 place-items-center bg-(--d-raised) px-1.5 font-mono text-[11px] text-highlighted ring-[length:var(--hair)] ring-(--d-line) ring-inset"
+                >{{ key }}</kbd>
+              </span>
+            </li>
+          </ul>
+        </div>
+      </div>
+    </template>
+    <template #footer>
+      <span>专注模式{{ focus ? '已开启' : '已关闭' }}</span>
+      <button
+        type="button"
+        class="px-2 py-1 text-muted transition-colors hover:bg-(--d-raised-strong) hover:text-highlighted"
+        @click="focus = !focus"
+      >
+        {{ focus ? '退出专注模式' : '进入专注模式' }}
+      </button>
+    </template>
+  </UModal>
+</template>

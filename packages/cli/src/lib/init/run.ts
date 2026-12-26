@@ -1,16 +1,19 @@
+import { join } from 'node:path'
 import { runDoctor } from '../../commands/doctor'
 import type { CliContext } from '../../core/context'
 import { planAgents } from '../agents/plan'
-import { dropSkillsPointer } from '../agents/run'
+import { addSkillsPointer } from '../agents/run'
 import { findInstalledSkills, runSkills, skillsCommand } from '../agents/skills'
+import type { ProgramStatus } from '../command'
 import type { CliDebug } from '../debug'
 import { createNoopCliDebug } from '../debug'
 import { cliErrors } from '../errors'
 import { detectFramework } from '../map/detect'
 import type { Framework } from '../map/types'
-import { evlogReached, resolveEvlog, resolveProject } from '../project'
+import { evlogReached, readJson, resolveEvlog, resolveProject } from '../project'
 import type { PackageJson, ProjectInfo } from '../project'
 import { getFramework, isInitFramework } from '../frameworks'
+import { findDestination } from './catalog'
 import type { DrainId, EnricherId, ExtraId, OfferContext, SamplingProfile } from './catalog'
 import { configuredService, planWiring } from './wiring'
 import type { FileAction, ManualStep } from './wiring'
@@ -121,6 +124,8 @@ export interface InitOptions {
   agentGuide?: boolean
   /** Force non-interactive regardless of the terminal (set by `--json`). */
   nonInteractive?: boolean
+  /** Where the questions say the run waits on an answer. */
+  status?: ProgramStatus
 }
 
 /** The package name without its scope: `@acme/checkout` → `checkout`. */
@@ -144,6 +149,16 @@ export function detectNitroMajor(pkg: PackageJson | null, framework: Framework):
   }
   if ('nitropack' in deps) return 2
   return 3
+}
+
+/** The entry points the chosen drains are imported from that the installed evlog does not export. */
+async function missingEntries(installPath: string, drains: DrainId[]): Promise<string[]> {
+  const manifest = await readJson<{ exports?: Record<string, unknown> }>(join(installPath, 'package.json'))
+  const entries = manifest?.exports
+  if (!entries) return []
+  return drains
+    .map(id => findDestination(id)?.specifier)
+    .filter((specifier): specifier is string => !!specifier && !(specifier.replace('evlog', '.') in entries))
 }
 
 function majorFromRange(range: string): number {
@@ -175,8 +190,8 @@ export async function runInit(
     r => ({ framework: r.framework }),
   )
 
-  /* `map` scans more frameworks than `init` can wire: refuse the map-only ones
-     here, before any prompt, instead of crashing in the planner. */
+  /* A framework `map` scans may have no `init` planner yet: refuse it here,
+     before any prompt, instead of crashing in the planner. */
   if (!isInitFramework(detection.framework)) {
     throw cliErrors.INIT_FRAMEWORK_UNSUPPORTED({ framework: detection.framework })
   }
@@ -265,6 +280,7 @@ export async function runInit(
         installRequested: base.install,
         agentGuideRequested: base.agentGuide,
         offers,
+        status: options.status,
       })
     } catch (error) {
       if (error instanceof InitCancelled) {
@@ -275,6 +291,14 @@ export async function runInit(
     }
   } else {
     answers = resolveAnswers(base)
+  }
+
+  /* An installed evlog is left at its version, which may be older than a drain this CLI knows. */
+  if (resolved.install) {
+    const missing = await missingEntries(resolved.install.path, [answers.devDrain, ...answers.prodDrains])
+    if (missing.length > 0) {
+      throw cliErrors.INIT_DRAIN_NOT_IN_EVLOG({ version: resolved.install.version, entries: missing.join(', ') })
+    }
   }
 
   log.set({
@@ -313,7 +337,7 @@ export async function runInit(
         root: project.packageDir,
         projectName: project.packageName ?? 'This project',
         framework: answers.framework,
-        hasSkills: true,
+        hasSkills: found.names.length > 0,
       })
       plan.actions.push(...guide.actions)
       plan.already.push(...guide.already)
@@ -354,7 +378,7 @@ export async function runInit(
   if (interactive && !dryRun) {
     let confirmed: boolean
     try {
-      confirmed = await confirmPlan(plan.actions, plan.already, runs)
+      confirmed = await confirmPlan(plan.actions, plan.already, runs, options.status)
     } catch (error) {
       if (error instanceof InitCancelled) {
         closeCancelled()
@@ -404,13 +428,14 @@ export async function runInit(
         r => ({ installed: r.ok }),
       )
       agentGuide.status = outcome.ok ? 'installed' : 'failed'
-      if (!outcome.ok) {
-        agentGuide.error = outcome.error
-        await log.step('rewriteBlock', () => dropSkillsPointer({
+      if (outcome.ok) {
+        await log.step('rewriteBlock', () => addSkillsPointer({
           root: project.packageDir,
           projectName: project.packageName ?? 'This project',
           framework: answers.framework,
-        }))
+        }, plan))
+      } else {
+        agentGuide.error = outcome.error
       }
     }
   }

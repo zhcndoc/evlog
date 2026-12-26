@@ -69,6 +69,8 @@ export const DEFAULT_ALLOWED_CUSTOM_KEYS: Record<string, string[]> = {
     'initProdDatadog',
     'initProdHyperdx',
     'initProdSazabi',
+    'initProdPolylane',
+    'initProdLoglane',
     'initProdLoki',
     'initProdClickhouse',
     'initProdNone',

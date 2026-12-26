@@ -1,5 +1,5 @@
 import type { ErrorOptions, EvlogErrorData } from './types'
-import { colors, isServer } from './utils'
+import { colors, shouldUseAnsiColors } from './utils'
 import { evlogErrorBrand, isEvlogError as hasEvlogErrorBrand } from './shared/error-brand'
 
 /** Non-enumerable storage so `JSON.stringify(error)` never exposes internal context */
@@ -120,7 +120,7 @@ export class EvlogError extends Error {
    * payload passed as `createError({ data })`.
    */
   get data(): EvlogErrorData | undefined {
-    const extra = (this as EvlogError & { [evlogErrorDataKey]?: Record<string, unknown> })[evlogErrorDataKey]
+    const extra = this.payload
     if (!extra && !this.code && !this.why && !this.fix && !this.link) return undefined
     return {
       ...extra,
@@ -131,8 +131,16 @@ export class EvlogError extends Error {
     }
   }
 
+  /**
+   * The payload passed as `createError({ data })` or a catalog entry's `data`,
+   * without the guidance fields {@link EvlogError#data} merges over it.
+   */
+  get payload(): Record<string, unknown> | undefined {
+    return (this as EvlogError & { [evlogErrorDataKey]?: Record<string, unknown> })[evlogErrorDataKey]
+  }
+
   override toString(): string {
-    const useColors = isServer()
+    const useColors = shouldUseAnsiColors()
 
     const red = useColors ? colors.red : ''
     const yellow = useColors ? colors.yellow : ''

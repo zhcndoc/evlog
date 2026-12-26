@@ -1,25 +1,36 @@
 # OpenTelemetry
 
-已检查：2026-09-08 · 来源：https://opentelemetry.io/docs/
+Checked: 2026-09-08 · Source: https://opentelemetry.io/docs/
 
-它不是竞争对手，而将其视为竞争对手的页面会失去运行 Collector 的读者。evlog 提供 OTLP drain，因此真正的关系是“evlog 使用这一标准”。
+Not a competitor, and the page that treats it as one loses the reader who runs a collector. evlog ships an OTLP drain, so the true relationship is "evlog speaks this".
 
-## 它的作用
+## What it does
 
-- 三种信号：链路、指标、日志。一个 span 包含名称、持续时间、状态和属性。
-- 语义约定会将 `http.request.method`、`server.address` 和 `error.type` 等共享属性标准化。自定义应用属性同样有效。查询支持取决于后端。
-- SDK 负责为运行时添加检测；Collector 负责接收、处理和导出。OTLP 是线协议，可通过 gRPC 或 HTTP 传输。
-- 链路采样可以在 SDK 中基于头部进行，也可以在 Collector 中基于尾部进行。不要将链路采样等同于日志事件采样。
-- 上下文传播会在服务之间传递 `traceparent`。
+- Three signals: traces, metrics, logs. A span carries a name, a duration, a status, and attributes.
+- Semantic conventions standardize shared attributes such as `http.request.method`, `server.address`, and `error.type`. Custom application attributes are valid too. Query support depends on the backend.
+- SDKs instrument the runtime; the Collector receives, processes, and exports. OTLP is the wire protocol, over gRPC or HTTP.
+- Trace sampling can be head-based at the SDK or tail-based in the Collector. Do not equate trace sampling with log-event sampling.
+- Context propagation carries `traceparent` across services.
 
-## evlog 所处的位置
+## Where evlog sits
 
-- 宽事件是一条日志记录，而 span 表示链路中的一个计时操作。两者都可以携带应用属性。evlog 不会创建 span 或指标。
-- `evlog/otlp` 通过 OTLP HTTP 将日志导出到 `/v1/logs`，而不是导出到仅支持 gRPC 的端点，因此 evlog 事件会落在整个技术栈已经生成的 span 旁边。
-- `TraceContext` 增强器会读取传入的 `traceparent`，从而可以将事件与其他人启动的链路关联起来。其传入的父 span ID 不一定是当前活动的服务器 span ID。使用活动的 OTel SDK 上下文进行该关联。
+- A wide event is a log record, while a span represents a timed operation in a trace. Both can carry application attributes. evlog does not create spans or metrics.
+- `evlog/otlp` exports logs over OTLP HTTP to `/v1/logs`, not to gRPC-only endpoints, so an evlog event lands next to spans the rest of the stack already emits.
+- The `TraceContext` enricher reads the incoming `traceparent`, which can associate an event with a trace someone else started. Its incoming parent span ID is not necessarily the active server span ID. Use the active OTel SDK context for that association.
 
-## 我们绝不能说什么
+## What we must never say
 
-- OpenTelemetry 很重、很复杂或大材小用。这是定位话术，而不是事实判断；运行 Collector 的读者会将其视为无知。
-- evlog 可以取代它。evlog 是导出到它。
-- 属性命名是任意的。语义约定确实存在，而在其旁边自创字段名称的页面，实际上是在教读者养成一种会受到其供应商惩罚的习惯。
+- That OpenTelemetry is heavy, complicated, or overkill. That is a positioning line, not a claim, and the reader running a collector reads it as ignorance.
+- That evlog replaces it. It exports to it.
+- That attribute naming is arbitrary. Semantic conventions exist and a page inventing field names next to them is teaching the reader a habit their vendor will punish.
+
+## Security
+
+Checked: 2026-12-18 · @opentelemetry/api 1.10.0, @opentelemetry/api-logs 0.223.0, @opentelemetry/sdk-logs 3.2.0, @opentelemetry/exporter-logs-otlp-http 0.303.0, method in [README.md](./README.md#security)
+Sources: https://registry.npmjs.org/@opentelemetry/sdk-logs/3.2.0 and the registry entry of every package in the tree, https://github.com/advisories, https://github.com/open-telemetry/.github/blob/main/SECURITY.md, https://scorecard.dev/viewer/?uri=github.com/open-telemetry/opentelemetry-js, https://github.com/open-telemetry/opentelemetry-collector-contrib/tree/main/processor/redactionprocessor
+
+- Measured as the four packages a Node app installs to export logs over OTLP HTTP: 11 packages that 6 npm accounts can publish into, all 11 with provenance, each top-level version published from GitHub Actions.
+- No install scripts in the tree. `npm audit` reports nothing for these versions.
+- No redaction in the SDK packages. Redaction lives in the Collector, as the `redaction` processor in opentelemetry-collector-contrib.
+- opentelemetry-js has private vulnerability reporting and takes its policy from the `open-telemetry` organization. OpenSSF Scorecard: 7.2.
+- evlog exports to this stack rather than replacing it, so a security sentence compares evlog's own install with the SDK's, never with the Collector.

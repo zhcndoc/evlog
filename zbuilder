@@ -1,3 +1,7 @@
+FROM node:24-bookworm AS cjk
+
+RUN apt-get update -qq && apt-get install -y --no-install-recommends fonts-arphic-gbsn00lp && rm -rf /var/lib/apt/lists/*
+
 FROM node:24-bookworm AS builder
 
 WORKDIR /app
@@ -6,11 +10,28 @@ ENV CI=true
 
 RUN corepack enable pnpm
 
-COPY . .
+COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
+COPY patches ./patches
+COPY apps/docs/package.json ./apps/docs/
+COPY packages/evlog/package.json ./packages/evlog/
 
-RUN pnpm install --frozen-lockfile --filter evlog-docs...
+RUN --mount=type=cache,id=evlog-docs-pnpm,target=/root/.local/share/pnpm/store pnpm install --fetch-retries=3 --fetch-timeout=90000 --frozen-lockfile --filter evlog-monorepo --filter evlog-docs...
 
-RUN pnpm run build:docs
+COPY turbo.json ./
+COPY apps/docs ./apps/docs
+COPY packages/evlog ./packages/evlog
+COPY packages/cli/src ./packages/cli/src
+COPY skills ./skills
+
+# Use a font with Chinese glyphs for the server-rendered share cards only.
+COPY --from=cjk /usr/share/fonts/truetype/arphic-gbsn00lp/gbsn00lp.ttf ./apps/docs/server/og/zh-CN.ttf
+RUN sed -i 's|bytes:../../../public/landing/fonts/geist-[34]00.woff|bytes:../../og/zh-CN.ttf|g' apps/docs/server/routes/og/*.get.ts
+
+# Key both the prerendered content and the search index by the files in this image.
+RUN --mount=type=bind,source=.,target=/checkout,ro \
+    if [ -d /checkout/.git ]; then ln -s /checkout/.git .git; fi && \
+    EVLOG_BUNDLED_DOCS_REF="$(find apps/docs/content -type f -print0 | sort -z | xargs -0 sha256sum | git hash-object --stdin)" \
+    pnpm run build:docs
 
 FROM node:24-bookworm-slim
 
@@ -21,6 +42,7 @@ ENV NODE_ENV=production \
     PORT=8080
 
 COPY --from=builder /app/apps/docs/.output ./.output
+COPY --from=cjk /usr/share/doc/fonts-arphic-gbsn00lp/copyright /usr/share/doc/fonts-arphic-gbsn00lp/copyright
 
 EXPOSE 8080
 

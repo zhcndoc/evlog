@@ -1,11 +1,12 @@
 import type { AuditableLogger, AuditInput, AuditMethod, ForkableLogger } from './audit'
-import type { DrainContext, EnvironmentContext, FieldContext, Log, LogLevel, LoggerConfig, RequestLogEntry, RequestLogger, RequestLoggerOptions, TailSamplingContext, WideEvent } from './types'
+import type { DrainContext, EnvironmentContext, FieldContext, Log, LogLevel, LoggerConfig, RedactConfig, RequestLogEntry, RequestLogger, RequestLoggerOptions, TaggedLog, TailSamplingContext, WideEvent } from './types'
 import { buildAuditFields, consumeAuditForceKeep, finalizeAudit } from './audit'
 import { markGloballyRedacted, redactEvent, resolveRedactConfig } from './redact'
 import type { PluginRunner } from './shared/plugin'
 import { createPluginRunner, getEmptyPluginRunner } from './shared/plugin'
 import { buildErrorEntries, compactStackForStorage, PRETTY_ERROR_TREE_SPACER } from './shared/pretty-error'
 import { resolveDevTerminal } from './shared/dev-terminal'
+import { encodeProgramStatus, errorStatus, isErrorWideEvent, programStatusEnabled } from './shared/program-status'
 import { globalConfig } from './shared/globalRegistry'
 import { publishWideEvent } from './shared/wideEventChannel'
 import { deliverPendingDrains } from './shared/shutdown'
@@ -371,6 +372,27 @@ function emitWideEvent(
 }
 
 /**
+ * The redaction policy `initLogger()` resolved, which every emitted wide event goes through:
+ * the app's `redact` option, or the built-in patterns in production when it is unset.
+ * `undefined` when redaction is off or `initLogger()` has not run.
+ *
+ * For integrations that capture values outside the wide event and need them redacted before
+ * reshaping them, such as truncating a tool result: pass the config to `redactEvent()`.
+ * A `redact` option given to one framework middleware (`evlog({ redact })` in Hono or Express)
+ * is not global and is not returned here.
+ *
+ * @example
+ * import { getRedactConfig, redactEvent } from 'evlog/toolkit'
+ *
+ * const redact = getRedactConfig()
+ * const fields = { tool: { arguments: args } }
+ * log.set(redact ? redactEvent(fields, redact) : fields)
+ */
+export function getRedactConfig(): Readonly<RedactConfig> | undefined {
+  return state.redact
+}
+
+/**
  * Apply the global `redact` config to a wide event built outside the logger,
  * such as a client event received by the ingest endpoint. Returns the event
  * unchanged when redaction is off.
@@ -692,6 +714,8 @@ function flushPrettyLines(lines: string[]): void {
   writeOwnOutput(() => console.log(lines.join('\n')))
 }
 
+let prettyErrorCount = 0
+
 function prettyPrintWideEvent(event: Record<string, unknown>): void {
   const { timestamp, level, service, environment, version, ...rest } = event
   const ts = typeof timestamp === 'string' ? timestamp.slice(11, 23) : ''
@@ -822,6 +846,11 @@ function prettyPrintWideEvent(event: Record<string, unknown>): void {
 
   if (!browser && lines.length > 0) {
     flushPrettyLines(lines)
+    if (nativeStdoutWrite && process.env.VITEST !== 'true' && isErrorWideEvent(event) && programStatusEnabled(process.env, process.stdout)) {
+      prettyErrorCount += 1
+      const status = encodeProgramStatus(errorStatus(event, prettyErrorCount))
+      writeOwnOutput(() => nativeStdoutWrite(status))
+    }
   }
 }
 
@@ -876,6 +905,34 @@ export { _log as log }
  * with drains and sampling, keep `initLogger()` + `createLogger()`.
  */
 export default _log
+
+function createTaggedMethod(level: LogLevel, tag: string) {
+  return function taggedMethod(message: string, ...args: unknown[]): void {
+    emitTaggedLog(level, tag, formatMessage(message, args))
+  }
+}
+
+/**
+ * Bind a tag to the simple {@link log} API, the evlog name for consola's
+ * `consola.withTag(tag)`. Every call prints under `tag`, so a message is never
+ * read as a tag, even when it holds a `%s` specifier.
+ *
+ * @example
+ * ```ts
+ * const log = withTag('checkout')
+ * log.info('cart loaded with %d items', 3)
+ * ```
+ */
+export function withTag(tag: string): TaggedLog {
+  return {
+    info: createTaggedMethod('info', tag),
+    error: createTaggedMethod('error', tag),
+    warn: createTaggedMethod('warn', tag),
+    debug: createTaggedMethod('debug', tag),
+    fatal: createTaggedMethod('fatal', tag),
+    trace: createTaggedMethod('trace', tag),
+  }
+}
 
 const noopAudit = Object.assign(() => {}, { deny: () => {} }) as AuditMethod
 /**
@@ -1122,19 +1179,19 @@ export function createLogger<T extends object = Record<string, unknown>>(initial
       }
     },
 
-    emit(overrides?: FieldContext<T> & { _forceKeep?: boolean, _durationMs?: number }): WideEvent | null {
+    emit(overrides?: FieldContext<T> & { _forceKeep?: boolean, _durationMs?: number, _defaultLevel?: LogLevel }): WideEvent | null {
       if (emitted) {
         warnPostEmit('log.emit()', 'Ignoring duplicate emit.')
         return null
       }
 
       const durationMs = overrides?._durationMs ?? elapsedMs(startTime)
-      const level: LogLevel = manualLevel ?? (hasFatal ? 'fatal' : hasError ? 'error' : hasWarn ? 'warn' : 'info')
+      const level: LogLevel = manualLevel ?? (hasFatal ? 'fatal' : hasError ? 'error' : overrides?._defaultLevel ?? (hasWarn ? 'warn' : 'info'))
 
       // Audit records are compliance evidence and stay force-kept, so read the
       // flag before discard decides whether the event is dropped.
       const auditForceKeep = consumeAuditForceKeep(context)
-      if (discarded && !auditForceKeep && !hasError && !hasFatal && manualLevel !== 'error' && manualLevel !== 'fatal') {
+      if (discarded && !auditForceKeep && !hasError && !hasFatal && level !== 'error' && level !== 'fatal') {
         emitted = true
         pendingWideEvent = null
         return null
@@ -1173,7 +1230,7 @@ export function createLogger<T extends object = Record<string, unknown>>(initial
       if (overrides) {
         const obj = serializeErrorsIn(overrides) as Record<string, unknown>
         for (const key in obj) {
-          if (key !== '_forceKeep' && key !== '_durationMs') context[key] = obj[key]
+          if (key !== '_forceKeep' && key !== '_durationMs' && key !== '_defaultLevel') context[key] = obj[key]
         }
       }
       context.durationMs = durationMs
@@ -1229,6 +1286,22 @@ export function createRequestLogger<T extends object = Record<string, unknown>>(
     ...internalOptions,
     waitUntil: internalOptions?.waitUntil ?? optionsWaitUntil,
   })
+}
+
+/**
+ * {@link createLogger} under pino's `logger.child(bindings)` name. The bindings
+ * become the initial context of one wide event: calls accumulate until `emit()`
+ * instead of printing a line each, as pino's child logger does.
+ *
+ * @example
+ * ```ts
+ * const log = child({ module: 'billing' })
+ * log.set({ invoiceId: 'inv_42' })
+ * log.emit()
+ * ```
+ */
+export function child<T extends object = Record<string, unknown>>(bindings: Record<string, unknown>): AuditableLogger<T> {
+  return createLogger<T>(bindings)
 }
 
 export function getEnvironment(): EnvironmentContext {

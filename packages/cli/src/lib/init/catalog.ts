@@ -18,6 +18,7 @@ export type DrainId =
   | 'datadog'
   | 'hyperdx'
   | 'sazabi'
+  | 'loglane'
   | 'loki'
   | 'clickhouse'
   | 'none'
@@ -139,6 +140,16 @@ export const DESTINATIONS: readonly Destination[] = [
     factory: 'createSazabiDrain()',
     env: [{ name: 'SAZABI_INTAKE_URL', hint: 'intake URL' }],
     docs: '/integrate/adapters/cloud/sazabi',
+    productionSafe: true,
+  },
+  {
+    id: 'loglane',
+    label: 'Loglane',
+    hint: 'Open source, on your Cloudflare account or hosted',
+    specifier: 'evlog/loglane',
+    factory: 'createLoglaneDrain()',
+    env: [{ name: 'LOGLANE_INGEST_TOKEN', hint: 'ingest token; self-hosted also needs LOGLANE_INGEST_URL' }],
+    docs: '/integrate/adapters/hybrid/loglane',
     productionSafe: true,
   },
   {
@@ -357,7 +368,7 @@ export const EXTRAS: readonly Extra[] = [
     label: 'Vite plugin',
     hint: 'Strip log.debug() from production builds, inject source locations',
     docs: '/reference/vite-plugin',
-    frameworks: ['tanstack-start'],
+    frameworks: ['tanstack-start', 'sveltekit'],
   },
   {
     id: 'ai',

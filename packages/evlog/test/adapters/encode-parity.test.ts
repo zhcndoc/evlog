@@ -1,9 +1,11 @@
+import { inspect } from 'node:util'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { WideEvent } from '../../src/types'
 import { createAxiomDrain, sendBatchToAxiom } from '../../src/adapters/axiom'
 import { createBetterStackDrain, sendBatchToBetterStack } from '../../src/adapters/better-stack'
 import { createDatadogDrain, sendBatchToDatadog } from '../../src/adapters/datadog'
 import { createOTLPDrain, sendBatchToOTLP } from '../../src/adapters/otlp'
+import { createLoglaneDrain, sendBatchToLoglane } from '../../src/adapters/loglane'
 import { createSazabiDrain, sendBatchToSazabi } from '../../src/adapters/sazabi'
 import { createSentryDrain, sendBatchToSentry } from '../../src/adapters/sentry'
 
@@ -50,14 +52,21 @@ const ADAPTERS: ParityCase[] = [
   {
     name: 'datadog',
     label: 'Datadog',
-    drain: () => createDatadogDrain({ apiKey: 'key' }),
-    send: () => sendBatchToDatadog([event], { apiKey: 'key' }),
+    // An explicit repositoryUrl keeps the factory's git.repository_url detection out of the comparison.
+    drain: () => createDatadogDrain({ apiKey: 'key', repositoryUrl: 'github.com/acme/shop' }),
+    send: () => sendBatchToDatadog([event], { apiKey: 'key', repositoryUrl: 'github.com/acme/shop' }),
   },
   {
     name: 'otlp',
     label: 'OTLP',
     drain: () => createOTLPDrain({ endpoint: 'http://localhost:4318' }),
     send: () => sendBatchToOTLP([event], { endpoint: 'http://localhost:4318' }),
+  },
+  {
+    name: 'loglane',
+    label: 'Loglane',
+    drain: () => createLoglaneDrain({ apiKey: 'key', dataset: 'ds' }),
+    send: () => sendBatchToLoglane([event], { apiKey: 'key', dataset: 'ds' }),
   },
   {
     name: 'sazabi',
@@ -86,10 +95,12 @@ describe('adapter encode parity', () => {
   beforeEach(() => {
     fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 200 }))
     vi.spyOn(console, 'error').mockImplementation(() => {})
+    vi.stubEnv('EVLOG_DRAIN_ERROR_BODY', '')
   })
 
   afterEach(() => {
     vi.restoreAllMocks()
+    vi.unstubAllEnvs()
   })
 
   it.each(ADAPTERS)('$name: drain and sendBatch issue the same request', async (adapter) => {
@@ -116,5 +127,19 @@ describe('adapter encode parity', () => {
     await adapter.drain()({ event })
     const logged = errorSpy.mock.calls.flat().map(String).join(' ')
     expect(logged).toContain(`${adapter.label} API error: 400 Bad Request`)
+  })
+
+  it.each(ADAPTERS)('$name: a rejected credential echoed in the response body is neither thrown nor logged', async (adapter) => {
+    const body = '{"code":16,"message":"scheme or token does not match: Bearer my-expired-token"}'
+    fetchSpy.mockImplementation(() => Promise.resolve(new Response(body, { status: 401, statusText: 'Unauthorized' })))
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+
+    const error = await adapter.send().catch((e: unknown) => e)
+    await adapter.drain()({ event })
+
+    expect(String(error)).toBe(`DrainDeliveryError: ${adapter.label} API error: 401 Unauthorized`)
+    const logged = errorSpy.mock.calls.flat().map(arg => inspect(arg)).join(' ')
+    expect(logged).toContain(`${adapter.label} API error: 401 Unauthorized`)
+    expect(logged).not.toContain('my-expired-token')
   })
 })

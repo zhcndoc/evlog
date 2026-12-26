@@ -1,0 +1,52 @@
+<script setup lang="ts">
+import { useTimeoutFn } from '@vueuse/core'
+
+defineProps<{ compact?: boolean }>()
+const { open } = useContentSearch()
+const { getKbdKey } = useKbd()
+const intent = useSearchIntent()
+// Warm the command palette chunks + search worker as soon as the pointer rests on the trigger.
+const { start, stop } = useTimeoutFn(() => {
+  intent.value = true
+}, 40, { immediate: false })
+
+function trigger() {
+  intent.value = true
+  open.value = true
+}
+</script>
+
+<template>
+  <button
+    type="button"
+    class="group/search relative flex h-9 items-center"
+    :class="compact
+      ? 'w-9 justify-center text-muted transition-colors duration-150 hover:bg-(--d-raised-strong) hover:text-highlighted'
+      : 'd-control w-full gap-2 px-2.5 text-[13px] text-muted hover:text-default'"
+    :aria-label="compact ? '搜索文档' : undefined"
+    @pointerenter="start()"
+    @pointerleave="stop"
+    @pointerdown="intent = true"
+    @focus="intent = true"
+    @click="trigger"
+  >
+    <svg
+      viewBox="0 0 16 16"
+      class="shrink-0 text-dimmed transition-colors duration-150 group-hover/search:text-highlighted"
+      :class="compact ? 'size-[17px]' : 'size-3.5'"
+      fill="none"
+      aria-hidden="true"
+    >
+      <circle cx="7" cy="7" r="4.5" stroke="currentColor" stroke-width="1.35" />
+      <path d="m10.35 10.35 3.15 3.15" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" />
+    </svg>
+    <span :class="compact ? 'sr-only' : 'flex-1 text-left'">搜索</span>
+    <kbd v-if="!compact" class="flex items-center gap-0.5 font-mono text-[10.5px] leading-none text-dimmed">
+      <span
+        v-for="key in [getKbdKey('meta'), 'K']"
+        :key
+        class="grid h-[18px] min-w-[18px] place-items-center bg-(--ui-bg)/70 px-1 shadow-[inset_0_0_0_var(--hair)_var(--d-line)] transition-[color,box-shadow] duration-150 group-hover/search:text-muted group-hover/search:shadow-[inset_0_0_0_var(--hair)_var(--rim)]"
+      >{{ key }}</span>
+    </kbd>
+  </button>
+</template>

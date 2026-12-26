@@ -96,6 +96,16 @@ export function getConsoleMethod(level: LogLevel): 'log' | 'info' | 'warn' | 'er
   return level as 'log' | 'info' | 'warn' | 'error'
 }
 
+export function shouldUseAnsiColors(): boolean {
+  if (!isServer()) return false
+  if (typeof process === 'undefined') return false
+  const { env } = process
+  if (env?.NO_COLOR !== undefined && env.NO_COLOR !== '') return false
+  const force = env?.FORCE_COLOR
+  if (force !== undefined && force !== '') return force !== '0'
+  return process.stderr?.isTTY === true
+}
+
 export const colors = {
   reset: '\x1B[0m',
   bold: '\x1B[1m',
@@ -262,6 +272,7 @@ const patternCache = new Map<string, RegExp>()
  * - `*` matches any characters except the separator
  * - `**` matches any characters including the separator
  * - `?` matches one character except the separator
+ * - with the `/` separator, a trailing `/**` also matches the base path: `/api/**` matches `/api`
  */
 export function globToRegExp(pattern: string, separator: '/' | '.' = '/'): RegExp {
   const cacheKey = `${separator}:${pattern}`
@@ -275,7 +286,7 @@ export function globToRegExp(pattern: string, separator: '/' | '.' = '/'): RegEx
       .replace(/\*/g, segment)
       .replace(/{{GLOBSTAR}}/g, '.*')
       .replace(/\?/g, char)
-    regex = new RegExp(`^${regexPattern}$`)
+    regex = new RegExp(`^${separator === '/' ? regexPattern.replace(/\/\.\*$/, '(?:/.*)?') : regexPattern}$`)
     patternCache.set(cacheKey, regex)
   }
   return regex
@@ -284,6 +295,7 @@ export function globToRegExp(pattern: string, separator: '/' | '.' = '/'): RegEx
 /**
  * Match a path against a glob pattern.
  * Supports * (any chars except /) and ** (any chars including /).
+ * A trailing `/**` also matches the base path, so `/api/**` matches `/api`.
  */
 export function matchesPattern(path: string, pattern: string): boolean {
   return globToRegExp(pattern, '/').test(path)

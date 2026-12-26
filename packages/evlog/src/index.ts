@@ -36,24 +36,32 @@ export {
   defineAuditCatalog,
   defineError,
   defineErrorCatalog,
+  findErrorDefinition,
+  formatError,
+  listErrorDefinitions,
+  toErrorReference,
 } from './catalog'
 export type {
+  AnyDefinedError,
   AuditCatalog,
   AuditCatalogEntry,
   AuditCatalogMap,
+  CatalogError,
   DefinedCatalogAudit,
   DefinedError,
   ErrorCatalog,
   ErrorCatalogEntry,
   ErrorCatalogMap,
+  ErrorCatalogOptions,
+  ErrorReferenceEntry,
   ErrorFactoryOpts,
   ErrorFactoryOverrides,
 } from './catalog'
 export { EvlogError, createError, createEvlogError } from './error'
-export { createLogger, createRequestLogger, getEnvironment, initLogger, isEnabled, log, shouldKeep } from './logger'
+export { child, createLogger, createRequestLogger, getEnvironment, initLogger, isEnabled, log, shouldKeep, withTag } from './logger'
 export { default } from './logger'
 export { isLevelEnabled } from './utils'
-export { useLogger } from './runtime/server/useLogger'
+export { getLogger, useLogger } from './runtime/server/useLogger'
 export { parseError } from './runtime/utils/parseError'
 
 // Building blocks promoted from `evlog/toolkit` for ergonomics on the canonical
@@ -105,6 +113,7 @@ export type {
   SamplingConfig,
   SamplingRates,
   ServerEvent,
+  TaggedLog,
   TailSamplingCondition,
   TailSamplingContext,
   TransportConfig,

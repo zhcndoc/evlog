@@ -9,13 +9,21 @@ import { applyDeprecatedAlias as applyAlias } from './config'
 import { warnDeprecated } from './deprecate'
 import { createLoggerStorage as createStorage } from './storage'
 
-export * from './streamResponse'
+export {
+  isStreamingResponse,
+  shouldDeferEmitForResponse,
+  bindStreamingResponseLifecycle,
+  type StreamCompleteMeta,
+} from './streamResponse'
+export * from './chunk'
 export * from './compose'
 export { formatPublicEnvKeys, getRuntimeConfig, resolveAdapterConfig } from './config'
 export type { ConfigField } from './config'
 export * from './define'
 export * from './drain'
 export * from './enricher'
+export { getRedactConfig } from '../logger'
+export { redactEvent, resolveRedactConfig } from '../redact'
 export * from './errors'
 export * from './event'
 export * from './fork'
@@ -23,9 +31,13 @@ export * from './headers'
 export * from './http'
 export * from './integration'
 export * from './middleware'
+export { bindNodeResponseLifecycle } from './nodeResponse'
 export * from './plugin'
+export * from './program-status'
 export * from './routes'
 export * from './severity'
+export { flushPendingDrains } from './shutdown'
+export * from './trace-context'
 
 /**
  * Copy a deprecated config field onto its replacement when the replacement is

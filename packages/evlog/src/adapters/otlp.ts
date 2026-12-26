@@ -8,6 +8,7 @@ import type { OtlpAttributeValue } from '../shared/event'
 import { formatEventSummary, isPlainObject, toOtlpAttributeValue } from '../shared/event'
 import { DrainDeliveryError, EVLOG_VERSION } from '../shared/http'
 import { OTEL_SEVERITY_NUMBER, OTEL_SEVERITY_TEXT } from '../shared/severity'
+import { SPAN_ID_PATTERN, TRACE_ID_PATTERN, toTraceContextId } from '../shared/trace-context'
 import type { OTLPPartialSuccess } from './otlp-response'
 
 /**
@@ -128,15 +129,6 @@ async function withProtobufEncoder(config: ResolvedOTLPConfig): Promise<Resolved
   return { ...config, encodeProtobuf: encodeOTLPLogsRequest }
 }
 
-const TRACE_ID_PATTERN = /^[\da-f]{32}$/i
-const SPAN_ID_PATTERN = /^[\da-f]{16}$/i
-
-/** A W3C trace context id in OTLP's lowercase hex form, or `undefined` when malformed or all zeros. */
-function toTraceContextId(value: unknown, pattern: RegExp): string | undefined {
-  if (typeof value !== 'string' || !pattern.test(value) || /^0+$/.test(value)) return undefined
-  return value.toLowerCase()
-}
-
 const toAttributeValue = toOtlpAttributeValue
 
 /**
@@ -193,6 +185,16 @@ const SEMANTIC_CONVENTIONS: ReadonlyArray<readonly [string, readonly string[], S
   ['gen_ai.usage.cache_read.input_tokens', ['ai', 'cacheReadTokens'], 'integer'],
   ['gen_ai.usage.cache_creation.input_tokens', ['ai', 'cacheWriteTokens'], 'integer'],
   ['gen_ai.response.finish_reasons', ['ai', 'finishReason'], 'string[]'],
+  ['gen_ai.operation.name', ['gen_ai', 'operation', 'name'], 'string'],
+  ['gen_ai.tool.name', ['gen_ai', 'tool', 'name'], 'string'],
+  ['gen_ai.prompt.name', ['gen_ai', 'prompt', 'name'], 'string'],
+  ['mcp.method.name', ['mcp', 'method', 'name'], 'string'],
+  ['mcp.session.id', ['mcp', 'session', 'id'], 'string'],
+  ['mcp.protocol.version', ['mcp', 'protocol', 'version'], 'string'],
+  ['mcp.resource.uri', ['mcp', 'resource', 'uri'], 'string'],
+  ['jsonrpc.request.id', ['jsonrpc', 'request', 'id'], 'string'],
+  ['rpc.status_code', ['rpc', 'status_code'], 'string'],
+  ['error.type', ['error', 'type'], 'string'],
 ]
 
 function readPath(event: Record<string, unknown>, path: readonly string[]): unknown {
@@ -222,6 +224,7 @@ export interface OTLPLogRecordOptions {
 
 /**
  * @param shape See {@link OTLPRecordShape}. Defaults to `'json'`.
+ * @upstream npm:@opentelemetry/exporter-logs-otlp-http experimental/packages/otlp-transformer/src/logs/internal.ts#toLogRecord
  */
 export function toOTLPLogRecord(event: WideEvent, shape: OTLPRecordShape = 'json', options: OTLPLogRecordOptions = {}): OTLPLogRecord {
   const timestamp = new Date(event.timestamp).getTime() * 1_000_000 // Convert to nanoseconds
@@ -325,6 +328,7 @@ function decodePercentEncoded(value: string): string {
 }
 
 /** Headers from the environment. `OTEL_EXPORTER_OTLP_LOGS_HEADERS` replaces the generic headers by key. */
+// @upstream npm:@opentelemetry/exporter-logs-otlp-http experimental/packages/otlp-exporter-base/src/platform/node/configuration/otlp-node-http-env-configuration.ts#getNodeHttpConfigurationFromEnvironment
 function getHeadersFromEnv(): Record<string, string> | undefined {
   const headers = {
     ...parseOtelKeyValueList(process.env.OTEL_EXPORTER_OTLP_HEADERS || process.env.OTLP_HEADERS || process.env.NUXT_OTLP_HEADERS),
@@ -399,6 +403,7 @@ export function createOTLPDrain(overrides?: Partial<OTLPConfig>) {
   })
 }
 
+// @upstream npm:@opentelemetry/exporter-logs-otlp-http experimental/packages/otlp-transformer/src/logs/protobuf/response-deserializer.ts#deserializeExportLogsServiceResponse
 async function decodePartialSuccess(response: Response): Promise<OTLPPartialSuccess | undefined> {
   const contentType = response.headers.get('content-type') ?? ''
   if (contentType.includes('protobuf')) {
